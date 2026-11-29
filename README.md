@@ -43,9 +43,14 @@
 - **自检按当前磁盘版本重跑**：`score.py` 35 / `_market_phase.py` 26 / `fetch_phase.py` 15 /
   `fetch_institution.py` 7 项全绿，6 个脚本 `py_compile` 全过；因子加载器侧 `_audit_mytt.py`
   71/71 函数一致、`_selfcheck_indicators.py` 全部通过。
-- **仍存 3 处未对齐（未擅自改用户新增逻辑，已写入 SKILL.md 已知限制）**：
-  ① `classify_fund()` 的 `single_out` 不在 `score.py` 五档取值域，且 `score_frame()` 未传 `dark_net`
-     → 明盘流出票被跳过打分（4 只离线 mock 里 2 只 `grade`/`total` 为 NaN）；
+-   **21:45 / 21:39 版又修订**（用户继续补全）：`score_frame()` 把 `single_out` 转成 `unknown`
+  并在 `fund_raw`/`fund_why` 留痕，明盘流出票不再被跳过打分；`_refine.leader_points()` 加
+  `cum`/`rank` 入参避免逐票重算。**按 21:45 版复跑**：6 脚本编译全过、四个 `--selftest` 仍全绿、
+  离线自检 12 PASS / 0 FAIL；因子加载器侧新增 `scripts/_cross_check.py` 四源日 K 交叉校验实跑
+  600519 六组合 20 根、组内价格零误差。
+  **仍存 3 处口径问题（未擅自改逻辑，已写入 SKILL.md 已知限制）**：
+  ① rubric 未定义「单边流出」档 → 按 `unknown` 计 0 分，明盘流出不扣分；且 `score_frame()`
+     未传 `dark_net`，`classify_fund()` 的三条双档分支是死代码（暗盘只经 `dark` 参数进 `score()`）；
   ② `pool_cap` 截断未接入；③ `_refine.dark_signal()` 折价阈值（`PREMIUM_RATIO < -0.5`）与主批次
      `DEEP_MIN=-10%` 及「折价额 > 机构净买额」判据不一致，跨批次比分前须统一。
   另 `_refine.leader_points()` 只判 +6，10 分档仍须跑 `fetch_institution.py`。
