@@ -6,7 +6,9 @@
 
 ## 版本
 
-**V1.0**（2026-11-29）——首个公开版本，已发布至 https://github.com/miaomiao0047/qianliyan-decision-pioneer
+**V1.0**（2026-11-29）——首个公开版本，已同步发布：
+- GitHub：https://github.com/miaomiao0047/qianliyan-decision-pioneer
+- Gitee：https://gitee.com/miaomiao0047/qianliyan-decision-pioneer
 
 - 五维核心规则 + 四步执行流程（共振初选 → 环境校验 → 二次精筛 → A/B/C 分级）
 - 强化规则：硬科技主线加权、高位放量/短期暴涨强制降级 + ⚠️情绪风险标记
@@ -28,19 +30,21 @@ qianliyan-decision-pioneer/
 │   └── scoring-rubric.md         # 打分公式、权重表、A/B/C 阈值、第七节量化增强
 ├── _skillhub_meta.json           # WorkBuddy 技能元数据（中文显示名）
 ├── sync_to_github.sh             # git 版同步脚本（本机 git push 被安全策略拦截时不用）
-└── sync_to_github_api.py         # 当前可用的一键同步脚本（REST API + 本机 PAT）
+└── sync_to_github_api.py         # 当前可用的一键同步脚本（REST API，同时同步 GitHub + Gitee）
 ```
 
 ## 同步（每改一次技能就运行一次）
 
-本机 `git push` 被安全策略拦截，改用 GitHub REST API 推送：
+本机 `git push` 被安全策略拦截，改用两家平台的 REST API **同时推送**：
 
 ```bash
 D:/Python3.11/python.exe sync_to_github_api.py "V1.1: 更新说明"
 ```
 
 脚本会从 `~/.workbuddy/skills/decision-pioneer-stock-screener/` 拉最新文件，
-按 blob sha 比对后只上传变更文件；PAT 从 `C:/Users/50592/.git-credentials` 读取，不会写进仓库。
+按 blob sha 比对后只上传变更文件；GitHub 令牌从 `C:/Users/50592/.git-credentials` 读取、
+Gitee 令牌从 `C:/Users/50592/.gitee-cred` 读取，都不会写进仓库。
+GitHub 主分支 `main`，Gitee 主分支 `master`。
 
 ## 安装（WorkBuddy）
 
