@@ -32,6 +32,7 @@ FILES = [
     "_skillhub_meta.json",
     "_icon.png",
     "references/scoring-rubric.md",
+    "scripts/score.py",
     "sync_to_github.sh",
     "sync_to_github_api.py",
 ]
