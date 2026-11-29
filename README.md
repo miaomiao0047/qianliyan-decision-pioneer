@@ -30,7 +30,26 @@
   A 档仍 **0**、最高仍 **71**。表格生成脚本参数化（`gen_table.py --src score4.csv`），不手抄。
 - **新增 `scripts/pipeline.py`（全链路，本版由用户补全并纳入同步）**：取数 → 六条硬过滤 →
   GS/紫柱复刻 → 资金判档 → 情绪阶段 → 打分分级；兄弟技能定位不写死（环境变量 / 相对路径逐级查找）。
-- `SKILL.md` 自检三件套里 `score.py` 项数笔误 **33 → 35 项**（与同文件其他处及实际 35 PASS 一致）。
+- `SKILL.md` 自检段落里 `score.py` 项数笔误 **33 → 35 项**（与同文件其他处及实际 35 PASS 一致）。
+
+**V1.5.2 修订**（2026-11-29 21:28，用户补全后自检）——**接入精筛取数端 + 修 `--phase-file`**
+- **新增 `scripts/_refine.py`**（17 列精筛取数）：板块持续性 / 硬科技 / 抱团 / 龙虎榜 / 胜率 /
+  暗盘代理 / 追高四项，全走东财公开接口；板块按 496 个行业 × 8 根日 K 的横截面百分位判，带 1 小时缓存。
+  `pipeline.py` 由 `_kwargs_from_row()` 把精筛五项 + `dark` + 追高四项传进 `score()`，
+  `refine` 不再恒为 0（离线自检完整入参 `total=86` / `refine=36`，突破旧 50 分天花板；
+  联网冒烟 `refine=17`、`board=6 / hardtech=5 / leader=6 / dark=中性`）。
+- `pipeline.py --phase-file` 按 `_market_phase.REQUIRED_FIELDS` 白名单过滤，
+  `fetch_phase.py --json` 的 `raw/date/prev_date` 多余键不再触发 `TypeError`；11/27 读数仍判「高潮 / E3」。
+- **自检按当前磁盘版本重跑**：`score.py` 35 / `_market_phase.py` 26 / `fetch_phase.py` 15 /
+  `fetch_institution.py` 7 项全绿，6 个脚本 `py_compile` 全过；因子加载器侧 `_audit_mytt.py`
+  71/71 函数一致、`_selfcheck_indicators.py` 全部通过。
+- **仍存 3 处未对齐（未擅自改用户新增逻辑，已写入 SKILL.md 已知限制）**：
+  ① `classify_fund()` 的 `single_out` 不在 `score.py` 五档取值域，且 `score_frame()` 未传 `dark_net`
+     → 明盘流出票被跳过打分（4 只离线 mock 里 2 只 `grade`/`total` 为 NaN）；
+  ② `pool_cap` 截断未接入；③ `_refine.dark_signal()` 折价阈值（`PREMIUM_RATIO < -0.5`）与主批次
+     `DEEP_MIN=-10%` 及「折价额 > 机构净买额」判据不一致，跨批次比分前须统一。
+  另 `_refine.leader_points()` 只判 +6，10 分档仍须跑 `fetch_institution.py`。
+- 版本号保持 **V1.5.2**（技能内修订，未升版本）；`_refine.py` 已补进同步清单，GitHub / Gitee 与技能包同步。
 
 **V1.5.1**（2026-11-29）——**阶段读数改为取数函数 + `chase_penalty` 收紧为个股级**
 - **新增 `scripts/fetch_phase.py`（阶段读数取数端）**。上一版 `pass3_block.py` 里是
