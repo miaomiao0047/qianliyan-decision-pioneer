@@ -36,6 +36,7 @@ FILES = [
     "scripts/_market_phase.py",
     "scripts/fetch_phase.py",
     "scripts/pipeline.py",
+    "scripts/_refine.py",
     "scripts/fetch_institution.py",
     "sync_to_github.sh",
     "sync_to_github_api.py",
