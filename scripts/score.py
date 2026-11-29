@@ -271,6 +271,7 @@ def score(
              基础档位、降级规则与原因、情绪规则与 pool_cap、
              资金档（合并前/后 + 合并说明）、暗盘标记、追高惩罚标记。
     """
+
     # ---------------- 入参校验 ----------------
     if gs not in GS_POINTS:
         raise ValueError(f"gs 只接受 'G' / '' / 'S'，收到 {gs!r}")
@@ -332,11 +333,11 @@ def score(
     rule = None            # 个股级规则（R0~R4）
     target = None          # 个股级降级目标
     b_low = False          # 是否压到「B 档末位」
-    env_rule = None
+    env_phase = None       # 环境级：当日情绪阶段（原样回显，与个股无关）
+    env_rule = None        # 环境级：该阶段对应的单票规则（E1/E2/E3/None）
     pool_cap = None
     emotion_note = None
     no_new_entry = False
-    chase_penalty = False
     cur_grade = base_grade
 
     # 资金档被暗盘改过就必须留痕，否则报告里会看到「明明暗盘净卖却写着单边流入」。
@@ -345,14 +346,14 @@ def score(
 
     if emotion_phase is not None:
         spec = EMOTION_PHASES[emotion_phase]
+        env_phase = emotion_phase          # 环境级读数：当日阶段本身，与个股无关
         env_rule = spec["rule"]
         pool_cap = spec["cap"]
         emotion_note = spec["note"]
         no_new_entry = bool(spec.get("no_entry", False))
-        # 追高惩罚是**阶段级标记**（第七节：高潮期「强制追高惩罚、A 档减半」），
-        # 只要阶段命中 E3 就置真，不看这只票自己有没有追高特征——
-        # 个股自己的追高读数另有 risk_flags 记录，两个别混。
-        chase_penalty = (env_rule == "E3")
+        # 这里**不再**置 chase_penalty。上一版把它写成 `env_rule == "E3"`，
+        # 等于「今天是高潮」的第二份拷贝：60 只全是 True，报告里那一列挑不出任何票。
+        # 追高惩罚改为个股级，在第 7 段之后按「四项任一越线 / 基础 A 被 E3 压档」算。
         if spec["ceiling"] == "B" and cur_grade == "A":
             cur_grade = "B"
             tail = f"；同时命中追高特征：{'、'.join(lbl for _, lbl in hits)}" if hits else ""
@@ -425,6 +426,28 @@ def score(
     downgraded = grade != base_grade
     binding_rule = rule or (env_rule if grade != base_grade else None)
 
+    # ---------------- 8. 个股级追高惩罚（chase_penalty） ----------------
+    # 口径（只取这一种，不与环境级混用）：
+    #   A. 这只票自身命中第四节第 3 条的追高强特征——高位 / 放量 / 5 日涨幅 >30% /
+    #      20 日乖离 >15% 四项**任一**越线（detect_risk_hits 的结果，OR 口径）；
+    #   B. 或者它**基础档位本来是 A**、被情绪层 E3 压下来（环境级规则落到这只票身上）。
+    # 两支取并集。为什么并而不是只留 A：E3 压 A 的那只票本质是被当作追高标的处理，
+    # 如果只认 A 支，报告里「A→B」的票反而没有惩罚标记，标记就与它要说明的事脱钩。
+    # 反之，环境是高潮但这只票四项都没越线、基础档位也不是 A（B/C 票）→ 不置真：
+    # 「今天全场高潮」不是这只票的追高证据。
+    # 环境级信息另有 env_phase / env_rule 两个字段如实回显，不塞进这个布尔里。
+    chase_by_stock = bool(hit_labels)
+    chase_by_env = (base_grade == "A" and env_rule == "E3")
+    chase_penalty = chase_by_stock or chase_by_env
+    if chase_by_stock and chase_by_env:
+        chase_basis = "个股追高（%s）+ 基础A被E3压档" % "、".join(hit_labels)
+    elif chase_by_stock:
+        chase_basis = "个股追高（%s）" % "、".join(hit_labels)
+    elif chase_by_env:
+        chase_basis = "基础A被E3压档"
+    else:
+        chase_basis = ""
+
     if gs == "S" and not any("S 信号" in r for r in reasons):
         # S 一定在 C：即便降级规则没触发（例如同时命中持续流出，R0 先拿走），也要留痕
         reasons.append("存在 S 信号 → 不高于 C 档")
@@ -460,7 +483,13 @@ def score(
         "emotion_phase": emotion_phase,
         "emotion_rule": env_rule,
         "emotion_note": emotion_note,
+        # 环境级两字段（当日阶段 / 该阶段的单票规则）与个股级追高标记分开存：
+        # 前者说「今天什么行情」，后者说「这只票该不该按追高处理」，别互相顶替。
+        "env_phase": env_phase,
+        "env_rule": env_rule,
         "chase_penalty": chase_penalty,
+        "chase_basis": chase_basis,
+        "chase_hits": hit_labels,
         "pool_cap": pool_cap,
         "no_new_entry": no_new_entry,
         "reasons": reasons,
@@ -490,7 +519,7 @@ def format_result(r: dict) -> str:
         cap = r["pool_cap"]
         tail += f"｜情绪={r['emotion_phase']}" + (f"／池上限 {cap}" if cap is not None else "")
     if r["chase_penalty"]:
-        tail += "｜追高惩罚=是"
+        tail += f"｜追高惩罚=是（{r['chase_basis']}）"
     return comp + tail
 
 
@@ -544,7 +573,7 @@ SELFTEST_CASES = [
         "kwargs": dict(gs="G", purple=72, fund="double_in",
                        high_position=True, high_volume=True,
                        board=10, hardtech=5, leader=10, lhb=10, winrate=5),
-        "expect_total": 80, "expect_grade": "B", "expect_rule": "R3",
+        "expect_total": 80, "expect_grade": "B", "expect_rule": "R3", "expect_chase": True,
     },
     {
         # 2026-11-29 修掉的漏判：缩量新高，只高位不放量。
@@ -552,7 +581,7 @@ SELFTEST_CASES = [
         "kwargs": dict(gs="G", purple=72, fund="double_in",
                        high_position=True, high_volume=False,
                        board=10, hardtech=5, leader=10, lhb=10, winrate=5),
-        "expect_total": 90, "expect_grade": "B", "expect_rule": "R3",
+        "expect_total": 90, "expect_grade": "B", "expect_rule": "R3", "expect_chase": True,
     },
     {
         # 2026-11-29 第二条：只超 5 日涨幅（30.5% > 30%），量比与位置都不算。
@@ -560,7 +589,7 @@ SELFTEST_CASES = [
         "kwargs": dict(gs="G", purple=72, fund="double_in",
                        surge_5d=30.5,
                        board=10, hardtech=5, leader=10, lhb=10, winrate=5),
-        "expect_total": 90, "expect_grade": "B", "expect_rule": "R3",
+        "expect_total": 90, "expect_grade": "B", "expect_rule": "R3", "expect_chase": True,
         "expect_reason_contains": "5 日涨幅 +30.5% > 30%",
     },
     {
@@ -569,7 +598,7 @@ SELFTEST_CASES = [
         "kwargs": dict(gs="G", purple=72, fund="double_in",
                        bias_20=15.8,
                        board=10, hardtech=5, leader=10, lhb=10, winrate=5),
-        "expect_total": 90, "expect_grade": "B", "expect_rule": "R3",
+        "expect_total": 90, "expect_grade": "B", "expect_rule": "R3", "expect_chase": True,
         "expect_reason_contains": "20 日乖离率 +15.8% > 15%",
     },
     {
@@ -587,8 +616,29 @@ SELFTEST_CASES = [
         "kwargs": dict(gs="G", purple=45, fund="single_in",
                        high_position=True,
                        board=0, hardtech=3, leader=10, lhb=5, winrate=0),
-        "expect_total": 53, "expect_grade": "B", "expect_rule": None,
+        "expect_total": 53, "expect_grade": "B", "expect_rule": None, "expect_chase": True,
         "expect_reason_contains": "本已在 B 档",
+    },
+    {
+        # 个股级 vs 环境级的分界（2026-11-29 收紧 chase_penalty 的语义）：
+        # 当日高潮、但这只票四项都没越线、基础档位也不是 A（B 票）→ **不标**追高惩罚。
+        # 旧版这里必然是 True（chase_penalty = env_rule=="E3"），60 只全真就是这么来的。
+        "name": "用例12 高潮但B票无追高",
+        "kwargs": dict(gs="G", purple=45, fund="single_in",
+                       board=0, hardtech=3, leader=10, lhb=5, winrate=0,
+                       market="weak", emotion_phase="高潮"),
+        "expect_total": 53, "expect_grade": "B", "expect_rule": None,
+        "expect_chase": False,
+    },
+    {
+        # 另一支：基础档位是 A、被 E3 压下来 → 置真（哪怕四项都没越线）。
+        "name": "用例13 基础A被E3压档",
+        "kwargs": dict(gs="G", purple=72, fund="double_in",
+                       board=10, hardtech=5, leader=6, lhb=5, winrate=0,
+                       market="weak", emotion_phase="高潮"),
+        "expect_total": 76, "expect_grade": "B", "expect_rule": "E3",
+        "expect_chase": True,
+        "expect_reason_contains": "压到 B",
     },
     {
         "name": "算例 SKILL.md 43+32=75",
@@ -602,7 +652,7 @@ SELFTEST_CASES = [
                        high_position=True, high_volume=True,
                        pure_theme=True, no_fundamentals=True,
                        board=10, hardtech=5, leader=10, lhb=10, winrate=5),
-        "expect_total": 80, "expect_grade": "C", "expect_rule": "R4",
+        "expect_total": 80, "expect_grade": "C", "expect_rule": "R4", "expect_chase": True,
     },
     {
         # 基础档位本来就是 C 的纯题材高位放量票：不能再声称「压到 B 档末位」，
@@ -612,7 +662,7 @@ SELFTEST_CASES = [
                        high_position=True, high_volume=True,
                        pure_theme=True, no_fundamentals=True,
                        board=0, hardtech=0, leader=0, lhb=0, winrate=0),
-        "expect_total": 5, "expect_grade": "C", "expect_rule": "R4",
+        "expect_total": 5, "expect_grade": "C", "expect_rule": "R4", "expect_chase": True,
         "expect_b_low": False,
         "expect_reason_contains": "已在 C 档，维持",
     },
@@ -685,8 +735,10 @@ def _selftest() -> int:
             pass_case = False
         if "expect_fund" in c and r1["fund"] != c["expect_fund"]:
             pass_case = False
-        # 不传 emotion_phase 时 chase_penalty 必须恒为 False——它是 E3 的标记，不是默认值
-        if r1["chase_penalty"]:
+        # chase_penalty 现在是个股级标记（见 score() 第 8 段）：逐条声明期望值，缺省 False。
+        # 老的那条「不传情绪阶段就该为假」以**缺省值**的形式保留——凡是没写 expect_chase
+        # 的用例（不传 emotion_phase、四项都没越线）都必须算出 False，写错一样会挂。
+        if r1["chase_penalty"] != c.get("expect_chase", False):
             pass_case = False
         ok = ok and pass_case
         mark = "PASS" if pass_case else "FAIL"
@@ -705,8 +757,9 @@ def _selftest() -> int:
             detail.append(f"b_low {r1['b_low']}≠{c['expect_b_low']}")
         if "expect_fund" in c and r1["fund"] != c["expect_fund"]:
             detail.append(f"资金档 {r1['fund']}≠{c['expect_fund']}")
-        if r1["chase_penalty"]:
-            detail.append("无情绪阶段却置了 chase_penalty")
+        if r1["chase_penalty"] != c.get("expect_chase", False):
+            detail.append(f"追高惩罚 {r1['chase_penalty']}≠{c.get('expect_chase', False)}"
+                          f"（{r1['chase_basis'] or '无依据'}）")
         print(f"{c['name']:26s} {r1['resonance']:>4d} {r1['refine']:>4d} "
               f"{r1['penalty']:>4d} {r1['total']:>4d} {r1['grade']:>4s} "
               f"{str(r1['downgrade_rule'] or '-'):>4s}  {mark} "
