@@ -364,10 +364,13 @@ A 档门槛是**入参，不是常数**：强市 65 / 中性 70 / 弱市 75（`s
   传进 `score()`，`refine` 不再恒为 0。自检实测：完整入参 `total=86` / `refine=36`（突破旧 50 分天花板）；
   联网冒烟（`--limit 6 --no-price`）`refine=17`、`board=6 / hardtech=5 / leader=6 / dark=中性`。
   ⚠️ **仍存 4 处限制（2026-11-29 21:41 自检，未擅自改用户新增逻辑）**：
-  ① `classify_fund()` 在「明盘流出 + 暗盘不可得」时返回 `single_out`，不在 `score.py` 五档取值域内；
-     `score_frame()` 调它时**没有传 `dark_net`**，所以明盘流出的票全走这条路径 → 被异常分支跳过打分
-     （4 只离线 mock 中 2 只 `grade`/`total` 为 NaN，`error` 记 `ValueError: fund ... 收到 'single_out'`）。
-     修法：映射到 `double_out` / `divergent`，或把 `_refine` 算出的 `dark` 作为 `dark_net` 一并传入。
+  ① **21:45 版已修崩溃**：`classify_fund()` 仍返回内部中间值 `single_out`，但 `score_frame()`
+     会把它转成 `unknown`（0 分），并在 `fund_raw` / `fund_why` 留痕，明盘流出票不再被跳过打分
+     （21:28 版 4 只离线 mock 里 2 只 `grade`/`total` 为 NaN，21:45 版复跑已消除）。
+     **仍是口径取舍**：rubric 没定义「单边流出」档，按 unknown 计 0 分意味着明盘流出**不扣分**；
+     若要压到分歧档，须先在 rubric 定档位与分值，别在代码里自行给分。另 `score_frame()` 调
+     `classify_fund()` 时**未传 `dark_net`**，`double_in`/`double_out`/`divergent` 三条分支是死代码，
+     暗盘只通过 `dark` 参数进 `score()`。
   ② `pool_cap` 截断未接入：`score()` 返回的 `pool_cap` 没被调用方消费（冒烟输出 `pool_cap=nan`）。
   ③ **暗盘折价口径与主批次不一致**：`_refine.dark_signal()` 用 `PREMIUM_RATIO < -0.5`（折价 >0.5%）
      且只看 `disc_share >= 0.50`；主批次是 `DEEP_MIN=-10%` 深度折价，且另有「折价额 > 机构净买额」
