@@ -91,6 +91,13 @@ agent_created: true
 - 真实数据优先走用户已连接的金融类 MCP（NeoData / 东方财富 / iFinD / 通达信），其次 domain_search，最后 WebSearch（标媒体名 + 日期 + 非实时）
 - **基础因子统一入口**：价量、换手率、量比、成交额、总市值/流通市值、PE/PB、涨跌幅、振幅等基础因子，优先调用 `qianliyan-factor-loader` 技能的 `get_live()` 批量取（该技能已统一单位与口径：市值为亿元、成交额为亿元、涨跌幅/换手/振幅为百分比、历史 K 线量单位为手），避免每次临时换算出错。该技能通过腾讯免费接口取数，与 MCP 数据互相核验；若本机不可用则回退到 MCP。
 - **专有指标与赛道数据仍走 MCP**：GS 信号、紫色活跃柱这两项同花顺自研读数，公开数据无原版，拿不到也编不了（按缺省不加分，报告标注「不可得」）。明盘/暗盘可用公开数据**代理**——明盘≈主动主力资金（`fund_flow` 的 `active_main_inflow`/`active_main_outflow`）、暗盘≈大宗交易（`block_trade`，机构专用席位/折溢价），分别用 `qianliyan-factor-loader` 的 `parse_ming_pan` / `parse_block_trade` 解析，**口径不同须标注「代理」**。龙虎榜、板块强度、龙虎情绪、历史回测等仍由 Agent 调 MCP / domain_search 获取。
+- **第四维「主力资金」与第五维「二次过滤」的取证通道**（`qianliyan-factor-loader/scripts/neo_loader.py`，均已实测并提供解析函数）：
+  - 融资融券 → `margin` + `parse_margin(raw[, field])`：融资净买额、两融差额、占交易所余额比，用于判断杠杆资金方向，与主力净流入交叉验证
+  - 龙虎榜 → `top_traders` + `parse_top_traders(raw)`（榜单）/ `parse_top_traders(raw,'branch')`（席位）：上榜原因、净买额、游资标签、「机构专用」「沪股通专用」席位、席位近3月成功率，直接支撑「龙虎情绪」
+  - 股东结构 → `shareholder` + `parse_shareholder(raw,'equity')`（户数/集中度趋势）/ `'inst'`（机构分类持仓）/ `'exec'`（高管增减持）：户数下降+集中度上升=筹码集中，高管减持=扣分项
+  - 分红送转 → `dividend` + `parse_dividend(raw,'summary')`：派现募资比、连续分红，作为质地/防御性加分
+  - 宏观 → `macro_cn` / `macro_global` + `parse_macro_cn/global`：M2、社融、CPI、美债与失业率，用于第一维之外的「牛熊环境」判断
+  - 注意实测坑：龙虎榜 `turnover_amount` 是成交量(手)、`turnover_volume` 是成交额(元)（NeoData 自身渲染表头也标反）；分红返回数组混两种结构，必须用 `parse_dividend` 分流；宏观 `names` 是模糊匹配，须先看 `indicator_name` 再精确筛。
 - 综合得分公式、打分权重表、A/B/C 分级阈值、完整输出模板见 `references/scoring-rubric.md`，执行打分前先读取
 
 ## Resources
