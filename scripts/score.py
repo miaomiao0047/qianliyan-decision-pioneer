@@ -26,7 +26,9 @@ from __future__ import annotations
 # ---------------------------------------------------------------- 口径常量 --
 # 共振三要素（scoring-rubric 第一节）——改动需同步文档并重跑校准
 GS_POINTS = {"G": 15, "": 0, "S": -30}
-FUND_POINTS = {"double_in": 20, "single_in": 12, "double_out": -15}
+# "unknown" = 该维度读不到（如暗盘数据取不到）。按 SKILL.md 的纪律：不可得则不加分，
+# 绝不用「大概是这样」去填一个数。它不等价于「空档」，报告里必须写明哪一项缺。
+FUND_POINTS = {"double_in": 20, "single_in": 12, "double_out": -15, "unknown": 0}
 
 # 二次精筛五个加分项（scoring-rubric 第一节 2.）——只允许取这三档，不插值
 REFINE_ANCHORS = {
@@ -39,12 +41,25 @@ REFINE_ANCHORS = {
 REFINE_MAX = sum(v["max"] for v in REFINE_ANCHORS.values())   # 40
 
 # 负面减分项（scoring-rubric 第一节减分表）
+# 注意 "high_volume" 这一项在减分表里叫「高位放量」，定义是**合取**：
+#   股价处近一年 ≥80% 分位  **且**  当日量 > 20 日均量 2 倍。
+# 只高位不放量（缩量滞涨）不扣、只放量不高位（低位突破）也不扣。
+# 它和第四节的降级触发条件宽严不同——降级看「任一」，扣分看「同时」，这是文档原意，不是笔误。
 PENALTY = {"continuous_outflow": 15, "high_volume": 10, "bad_news": 15}
 PENALTY_LABEL = {
     "continuous_outflow": "持续资金流出（连续≥3日同向）",
-    "high_volume": "高位放量",
+    "high_volume": "高位放量（近一年≥80%分位 且 量比>2）",
     "bad_news": "利空公告",
 }
+
+# 第四节第 3 条的三个「强特征」——任一命中即 A 降 B（标 ⚠️情绪风险）。
+# 这是「追高」风险的三条独立证据线，缺一条不构成豁免：缩量新高、天量滞涨、
+# 五天暴涨三成，都是典型的接力盘将尽形态，不必三条同时成立。
+RISK_FEATURES = (
+    ("high_position", "高位（收盘处近一年 ≥80% 分位）"),
+    ("high_volume", "放量（当日量 > 20 日均量 2 倍）"),
+    ("surge_5d", "短期暴涨（5 日涨幅 > 30%）"),
+)
 
 # 档位门槛（scoring-rubric 第七节 6. 动态门槛）
 A_THRESHOLDS = {"strong": 65, "neutral": 70, "weak": 75}
@@ -113,6 +128,8 @@ def score(
     pure_theme: bool = False,
     no_fundamentals: bool = False,
     bad_news: bool = False,
+    high_position: bool = False,
+    surge_5d: bool = False,
     market: str = "neutral",
     a_threshold: int = None,
 ) -> dict:
@@ -121,7 +138,9 @@ def score(
     必填：gs（"G"/""/"S"）、purple（紫柱活跃度数值）、fund
          （"double_in"/"single_in"/"double_out"）
     精筛：board/hardtech/leader/lhb/winrate，只能取各自锚点值
-    负面：continuous_outflow / high_volume / pure_theme+no_fundamentals / bad_news
+    负面：continuous_outflow / bad_news / 追高三读数 high_position、high_volume、surge_5d
+         （追高三个读数是**独立**的：降级看任一命中，扣分要看 high_position 与 high_volume 同时成立）
+    题材：pure_theme + no_fundamentals（配合高位放量触发第 4 条）
     环境：market（"strong"/"neutral"/"weak"）或直接给 a_threshold 覆盖
 
     返回 dict：共振分、精筛分、扣分、总分（clamp 0~90）、档位、降级规则与原因。
@@ -130,7 +149,7 @@ def score(
     if gs not in GS_POINTS:
         raise ValueError(f"gs 只接受 'G' / '' / 'S'，收到 {gs!r}")
     if fund not in FUND_POINTS:
-        raise ValueError(f"fund 只接受 'double_in'/'single_in'/'double_out'，收到 {fund!r}")
+        raise ValueError(f"fund 只接受 'double_in'/'single_in'/'double_out'/'unknown'，收到 {fund!r}")
     if a_threshold is None:
         if market not in A_THRESHOLDS:
             raise ValueError(f"market 只接受 {list(A_THRESHOLDS)}，收到 {market!r}")
@@ -149,10 +168,12 @@ def score(
     refine = refine_points(board, hardtech, leader, lhb, winrate)
 
     # ---------------- 3. 负面扣分 ----------------
+    # 减分表的「高位放量」是合取：两个条件都满足才扣 10 分。
+    high_volume_combo = bool(high_position and high_volume)
     pen_items = []
     penalty = 0
     for key, hit in (("continuous_outflow", continuous_outflow),
-                     ("high_volume", high_volume),
+                     ("high_volume", high_volume_combo),
                      ("bad_news", bad_news)):
         if hit:
             penalty += PENALTY[key]
@@ -197,20 +218,38 @@ def score(
     # 文档里 3 在前 4 在后，但 4 的条件（纯题材+无基本面+高位放量）严格包含 3 的触发条件，
     # 若严格先判 3，「命中即止」会让第 4 条永远不可达（死规则）。故合并为一个判定点，
     # 由更具体的第 4 条优先——这不是改顺序，是让第 4 条不失效。
-    if target is None and high_volume:
-        if pure_theme and no_fundamentals:
+    #
+    # 宽严差异（2026-11-29 修正）：第 3 条看「高位 / 放量 / 短期暴涨**任一**」，
+    # 第 4 条看「高位放量」这个**合取组合**。此前本脚本两条都按 high_volume 单布尔实现，
+    # 结果只有「量比>2」才算命中，缩量新高与 5 日暴涨三成的票全部漏判——比文档偏宽。
+    # 现在三个读数各自独立传入，由这里按文档口径组合。
+    risk_hits = [label for key, label in RISK_FEATURES
+                 if {"high_position": high_position,
+                     "high_volume": high_volume,
+                     "surge_5d": surge_5d}[key]]
+
+    if target is None and risk_hits:
+        if pure_theme and no_fundamentals and high_volume_combo:
             rule = "R4"
             if base_grade == "A":
                 target = "C"
                 reasons.append("纯题材 + 无基本面 + 高位放量 → 压到 C 档（接力风险高）")
-            else:
+            elif base_grade == "B":
                 target = "B"
                 b_low = True
                 reasons.append("纯题材 + 无基本面 + 高位放量 → 压到 B 档末位（接力风险高）")
-        else:
+            else:
+                target = "C"
+                reasons.append("纯题材 + 无基本面 + 高位放量 → 本已在 C 档，标记「情绪博弈、接力风险高」")
+        elif base_grade == "A":
             rule = "R3"
             target = "B"
-            reasons.append("命中高位放量强特征 → A 档降 B 档，标 ⚠️情绪风险")
+            reasons.append(f"命中追高强特征：{'、'.join(risk_hits)} → A 档降 B 档，标 ⚠️情绪风险")
+        else:
+            # 第 3 条写的是「A 降 B」。票本来就在 B/C 档时没有可降的档位，
+            # 不能记成 R3——那会让「降级规则」这一列全是噪声，分不清谁真被降了。
+            # 但风险事实要留痕，写进 reasons，报告里照样标 ⚠️情绪风险。
+            reasons.append(f"命中追高强特征：{'、'.join(risk_hits)} → 本已在 {base_grade} 档，不触发降级，标注 ⚠️情绪风险")
 
     # ---------------- 6. 落地档位（只能降不能升） ----------------
     if target is None:
@@ -244,6 +283,8 @@ def score(
         "downgraded": downgraded,
         "downgrade_rule": rule,
         "b_low": b_low,
+        "risk_flags": risk_hits,
+        "high_volume_combo": high_volume_combo,
         "reasons": reasons,
     }
 
@@ -266,8 +307,11 @@ def format_result(r: dict) -> str:
 
 
 # --------------------------------------------------------------- 自检用例 --
-# 覆盖：A / B / C / R2(S 强制) / R1(S+紫柱走弱) / R3(高位放量降 A→B)
+# 覆盖：A / B / C / R2(S 强制) / R1(S+紫柱走弱) / R3(追高强特征任一命中) /
+#       R4(纯题材高位放量) / 资金不可得
 # 以及 SKILL.md 的算例（43 + 32 = 75 → A）
+# R3 特意拆成三条：高位+放量、仅高位不放量、仅 5 日暴涨。
+# 后两条是旧实现（按 high_volume 单布尔判）会漏掉的形态，留着防止改回去。
 SELFTEST_CASES = [
     {
         "name": "用例1 A档",
@@ -300,10 +344,38 @@ SELFTEST_CASES = [
         "expect_total": 30, "expect_grade": "C", "expect_rule": "R1",
     },
     {
-        "name": "用例6 高位放量A降B(R3)",
-        "kwargs": dict(gs="G", purple=72, fund="double_in", high_volume=True,
+        "name": "用例6 高位+放量(R3)",
+        "kwargs": dict(gs="G", purple=72, fund="double_in",
+                       high_position=True, high_volume=True,
                        board=10, hardtech=5, leader=10, lhb=10, winrate=5),
         "expect_total": 80, "expect_grade": "B", "expect_rule": "R3",
+    },
+    {
+        # 这一条是 2026-11-29 修掉的那个漏判：缩量新高，只高位不放量。
+        # 旧实现按 high_volume 单布尔判，此形态既不扣分也不降级，会直接进 A。
+        "name": "用例6b 仅高位不放量(R3)",
+        "kwargs": dict(gs="G", purple=72, fund="double_in",
+                       high_position=True, high_volume=False,
+                       board=10, hardtech=5, leader=10, lhb=10, winrate=5),
+        "expect_total": 90, "expect_grade": "B", "expect_rule": "R3",
+    },
+    {
+        # 同理：5 日暴涨三成但没有天量、也不是年内新高，旧实现同样漏判。
+        "name": "用例6c 仅5日暴涨(R3)",
+        "kwargs": dict(gs="G", purple=72, fund="double_in",
+                       surge_5d=True,
+                       board=10, hardtech=5, leader=10, lhb=10, winrate=5),
+        "expect_total": 90, "expect_grade": "B", "expect_rule": "R3",
+    },
+    {
+        # 第 3 条是「A 降 B」。本来就在 B 档的票不该被记成 R3——
+        # 否则「降级规则」这一列全是噪声，分不清谁真被降了。风险仍要在 reasons 留痕。
+        "name": "用例6d B档命中不记R3",
+        "kwargs": dict(gs="G", purple=45, fund="single_in",
+                       high_position=True,
+                       board=0, hardtech=3, leader=10, lhb=5, winrate=0),
+        "expect_total": 53, "expect_grade": "B", "expect_rule": None,
+        "expect_reason_contains": "本已在 B 档",
     },
     {
         "name": "算例 SKILL.md 43+32=75",
@@ -313,10 +385,17 @@ SELFTEST_CASES = [
     },
     {
         "name": "用例7 纯题材高位放量(R4)",
-        "kwargs": dict(gs="G", purple=72, fund="double_in", high_volume=True,
+        "kwargs": dict(gs="G", purple=72, fund="double_in",
+                       high_position=True, high_volume=True,
                        pure_theme=True, no_fundamentals=True,
                        board=10, hardtech=5, leader=10, lhb=10, winrate=5),
         "expect_total": 80, "expect_grade": "C", "expect_rule": "R4",
+    },
+    {
+        "name": "用例8 资金不可得(unknown)",
+        "kwargs": dict(gs="G", purple=40, fund="unknown",
+                       board=10, hardtech=5, leader=10, lhb=5, winrate=2),
+        "expect_total": 55, "expect_grade": "B", "expect_rule": None,
     },
 ]
 
@@ -337,6 +416,9 @@ def _selftest() -> int:
             and r1["grade"] == c["expect_grade"]
             and r1["downgrade_rule"] == c["expect_rule"]
         )
+        kw = c.get("expect_reason_contains")
+        if kw and not any(kw in r for r in r1["reasons"]):
+            pass_case = False
         ok = ok and pass_case
         mark = "PASS" if pass_case else "FAIL"
         detail = []
@@ -348,6 +430,8 @@ def _selftest() -> int:
             detail.append(f"档位 {r1['grade']}≠{c['expect_grade']}")
         if r1["downgrade_rule"] != c["expect_rule"]:
             detail.append(f"规则 {r1['downgrade_rule']}≠{c['expect_rule']}")
+        if kw and not any(kw in r for r in r1["reasons"]):
+            detail.append(f"原因缺「{kw}」")
         print(f"{c['name']:24s} {r1['resonance']:>4d} {r1['refine']:>4d} "
               f"{r1['penalty']:>4d} {r1['total']:>4d} {r1['grade']:>4s} "
               f"{str(r1['downgrade_rule'] or '-'):>4s}  {mark} "
