@@ -180,27 +180,43 @@ def classify_fund(main_net, main_pct, dark_net=None) -> tuple[str, str]:
 # ---------------------------------------------------------------------------
 # 4. 逐票指标（GS / 紫柱）：失败不静默，写进 err 列
 # ---------------------------------------------------------------------------
-def attach_indicators(df: pd.DataFrame, log=print) -> pd.DataFrame:
+def _one_indicator(code):
+    r = {"gs": None, "active": None, "is_purple": None,
+         "asof": None, "gspur_src": None, "err": None}
+    try:
+        st = di.latest_state(code + suffix(code))
+        r["asof"] = st.get("date")
+        r["active"] = st.get("active")
+        r["gs"] = st.get("gs_signal")
+        r["is_purple"] = st.get("is_purple")
+        r["gspur_src"] = st.get("data_source")
+    except Exception as exc:
+        r["err"] = str(exc)[:80]
+    r["code"] = code
+    return r
+
+
+def attach_indicators(df: pd.DataFrame, log=print, workers=8) -> pd.DataFrame:
     """逐票算 GS/紫柱。注意：不要用 out.loc[code] 逐行赋值——混合 dtype 下
-    .loc 行切片返回副本，写进去的东西会静默丢失（V1.5.0 之前的实测坑）。"""
+    .loc 行切片返回副本，写进去的东西会静默丢失（V1.5.0 之前的实测坑）。
+    全市场扫描时逐票一次日K请求太慢，这里用线程池并发；指标计算是纯 CPU，
+    网络在 di 内部，模块内无共享可变缓存，可安全并发。"""
     recs = []
     t0 = time.time()
-    for i, code in enumerate(df.index, 1):
-        r = {"gs": None, "active": None, "is_purple": None,
-             "asof": None, "gspur_src": None, "err": None}
-        try:
-            st = di.latest_state(code + suffix(code))
-            r["asof"] = st.get("date")
-            r["active"] = st.get("active")
-            r["gs"] = st.get("gs_signal")
-            r["is_purple"] = st.get("is_purple")
-            r["gspur_src"] = st.get("data_source")
-        except Exception as exc:
-            r["err"] = str(exc)[:80]
-        r["code"] = code
-        recs.append(r)
-        if i % 50 == 0:
-            log(f"  指标 {i}/{len(df)}  {time.time() - t0:.0f}s")
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    codes = list(df.index)
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        futs = {ex.submit(_one_indicator, c): c for c in codes}
+        done = 0
+        for f in as_completed(futs):
+            code = futs[f]
+            try:
+                recs.append(f.result())
+            except Exception as exc:
+                recs.append({"code": code, "err": f"线程失败 {type(exc).__name__}"})
+            done += 1
+            if done % 100 == 0:
+                log(f"  指标 {done}/{len(codes)}  {time.time() - t0:.0f}s")
     ind = pd.DataFrame(recs).set_index("code")
     out = df.join(ind, how="left", rsuffix="_new")
     for c in ("gs", "active", "is_purple", "asof", "gspur_src", "err"):
@@ -222,30 +238,90 @@ def load_scorer():
     return sc
 
 
+def _num(v):
+    """把 DataFrame 里的可能 NaN/None 收成 None 或 float，避免把 nan 塞进 score()."""
+    try:
+        if v is None or (isinstance(v, float) and pd.isna(v)):
+            return None
+    except Exception:
+        pass
+    try:
+        return float(v)
+    except Exception:
+        return None
+
+
+def _kwargs_from_row(r) -> dict:
+    """只有真取到的精筛项才往 score() 里塞；取不到就保持默认 0，不猜。"""
+    kw = {}
+    b = _num(r.get("board")); h = _num(r.get("hardtech"))
+    ld = _num(r.get("leader")); lhb = _num(r.get("lhb")); wr = _num(r.get("winrate"))
+    if b is not None and int(b) in (0, 6, 10):
+        kw["board"] = int(b)
+    if h is not None and int(h) in (0, 3, 5):
+        kw["hardtech"] = int(h)
+    if ld is not None and int(ld) in (0, 6, 10):
+        kw["leader"] = int(ld)
+    if lhb is not None and int(lhb) in (0, 5, 10):
+        kw["lhb"] = int(lhb)
+    if wr is not None and int(wr) in (0, 2, 5):
+        kw["winrate"] = int(wr)
+    dark = r.get("dark")
+    if isinstance(dark, str) and dark in ("流入", "分歧", "中性", "流出", "无大宗"):
+        kw["dark"] = dark
+    hp, hv = r.get("high_position"), r.get("high_volume")
+    if isinstance(hp, (bool,)) or (hp is not None and pd.notna(hp)):
+        kw["high_position"] = bool(hp)
+    if isinstance(hv, (bool,)) or (hv is not None and pd.notna(hv)):
+        kw["high_volume"] = bool(hv)
+    s5, b20 = _num(r.get("surge_5d")), _num(r.get("bias_20"))
+    if s5 is not None:
+        kw["surge_5d"] = s5
+    if b20 is not None:
+        kw["bias_20"] = b20
+    return kw
+
+
 def score_frame(df: pd.DataFrame, market="neutral", emotion_phase=None, log=print) -> pd.DataFrame:
     sc = load_scorer()
     rows = []
     for code, r in df.iterrows():
-        fund, why = classify_fund(r.get("main_net"), r.get("main_pct"))
-        if fund == "unknown":                    # score.py 只认四档，缺数据就不打分
-            rows.append({"code": code, "name": r.get("name"), "fund": fund,
+        fund_raw, why = classify_fund(r.get("main_net"), r.get("main_pct"))
+        if fund_raw == "unknown":                # 明盘真取不到：不打分，不拿 0 冒充
+            rows.append({"code": code, "name": r.get("name"), "fund": fund_raw,
                          "error": f"跳过打分：{why}"})
             continue
+        # scoring-rubric 只定义了四档（双流入/单边流入/分歧/双流出），没有「单边流出」。
+        # 明盘流出且暗盘不可得时，不自行编一个档位和分值，按 unknown（0 分）计入，
+        # 并在 fund_raw 列留痕，报告里单独说明。
+        fund = "unknown" if fund_raw == "single_out" else fund_raw
+        why = (f"{why}；文档未定义单边流出档，按 unknown 计 0 分（不自行给分）"
+               if fund_raw == "single_out" else why)
         gs = r.get("gs")
         gs = gs if gs in ("G", "S") else ""      # score.py 只认 'G'/''/'S'，None 会被拒
         active = r.get("active")
         purple = int(active) if pd.notna(active) else None
+        refine_kw = _kwargs_from_row(r)
         try:
             res = sc.score(gs=gs, purple=purple, fund=fund, market=market,
-                           emotion_phase=emotion_phase)
+                           emotion_phase=emotion_phase, **refine_kw)
         except TypeError:
             res = sc.score(gs=gs, purple=purple, fund=fund, market=market)
         except Exception as exc:
             rows.append({"code": code, "name": r.get("name"), "error": str(exc)[:80]})
             continue
         rec = {"code": code, "name": r.get("name"), "gs": gs, "active": purple,
-               "fund": fund, "close": r.get("close"), "pct_chg": r.get("pct_chg"),
-               "amount": r.get("amount"), "mv": r.get("mv"), "asof": r.get("asof")}
+               "fund": fund, "fund_raw": fund_raw, "fund_why": why, "close": r.get("close"), "pct_chg": r.get("pct_chg"),
+               "amount": r.get("amount"), "mv": r.get("mv"), "asof": r.get("asof"),
+               "industry": r.get("industry"), "board": refine_kw.get("board"),
+               "hardtech": refine_kw.get("hardtech"), "dark": refine_kw.get("dark"),
+               "board_note": r.get("board_note"), "hardtech_note": r.get("hardtech_note"),
+               "leader": refine_kw.get("leader"), "leader_note": r.get("leader_note"),
+               "lhb": refine_kw.get("lhb"), "lhb_note": r.get("lhb_note"),
+               "winrate": refine_kw.get("winrate"), "winrate_note": r.get("winrate_note"),
+               "dark_note": r.get("dark_note"),
+               "surge_5d": refine_kw.get("surge_5d"), "bias_20": refine_kw.get("bias_20")}
+
         if isinstance(res, dict):
             rec.update({k: v for k, v in res.items() if not isinstance(v, (list, dict))})
             rec["detail"] = json.dumps({k: v for k, v in res.items()
@@ -260,13 +336,17 @@ def score_frame(df: pd.DataFrame, market="neutral", emotion_phase=None, log=prin
 def main(argv=None):
     ap = argparse.ArgumentParser(description="决策先锋全链路")
     ap.add_argument("--out", required=True, help="输出目录")
-    ap.add_argument("--limit", type=int, default=None, help="只取前 N 只（调试用）")
+    ap.add_argument("--limit", type=int, default=None, help="只取快照前 N 只（调试用；不传=全市场翻页）")
+    ap.add_argument("--cap", type=int, default=None, help="硬过滤后只保留主力净额前 N 只（提速用）")
+    ap.add_argument("--workers", type=int, default=8, help="并发线程数（取数用，默认 8）")
     ap.add_argument("--min-amount", type=float, default=MIN_AMOUNT)
     ap.add_argument("--min-mv", type=float, default=MIN_MV)
     ap.add_argument("--market", default="neutral", choices=["strong", "neutral", "weak"])
     ap.add_argument("--phase-file", default=None, help="情绪阶段读数 JSON（可选）")
     ap.add_argument("--no-score", action="store_true", help="只取数+指标，不打分")
     ap.add_argument("--input", default=None, help="已存在的 stage2 风格 CSV（跳过取数）")
+    ap.add_argument("--no-refine", action="store_true", help="跳过精筛（板块/硬科技/暗盘/追高）")
+    ap.add_argument("--no-price", action="store_true", help="精筛时不取日K算追高四项（更快）")
     a = ap.parse_args(argv)
 
     os.makedirs(a.out, exist_ok=True)
@@ -287,8 +367,21 @@ def main(argv=None):
         df = fetch_universe(limit=a.limit, log=log)
         log(f"  拿到 {len(df)} 只")
         df = hard_filter(df, a.min_amount, a.min_mv, log=log)
+        if a.cap and len(df) > a.cap:
+            df = df.sort_values("main_net", ascending=False).head(a.cap)
+            log(f"  --cap {a.cap}：按主力净额取前 {len(df)} 只")
         log("附件指标（GS/紫柱）…")
-        df = attach_indicators(df, log=log)
+        df = attach_indicators(df, log=log, workers=a.workers)
+
+    # 精筛：板块持续性 / 硬科技 / 暗盘代理 / 追高四项（2026-11-29 新增）
+    # 任何一项失败只降级为 0 分并在 run.log 里留痕，不阻断整条链路。
+    if not a.no_refine:
+        try:
+            import _refine  # noqa: E402
+            df = _refine.attach(df, cache_dir=a.out, log=log, with_price=not a.no_price,
+                                workers=a.workers)
+        except Exception as exc:
+            log(f"  ⚠️ 精筛模块失败（{type(exc).__name__}: {str(exc)[:80]}），精筛项按 0 分继续")
 
     stage2 = os.path.join(a.out, "stage2.csv")
     df.to_csv(stage2, encoding="utf-8-sig", index=True)
