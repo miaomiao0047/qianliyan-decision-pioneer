@@ -1,0 +1,400 @@
+# -*- coding: utf-8 -*-
+"""
+score.py — 决策先锋打分（纯函数实现，不联网、不调模型、不读环境变量）
+=====================================================================
+存在意义：二次精筛原来是「0~+10」这种区间，同一份证据两次可能给不同分，
+A/B/C 会飘。本脚本把全部打分口径固化成常量与校验，**同一输入必然得到同一输出**。
+
+设计约束（改这个文件时别破坏）：
+  1. 纯函数：不 import 网络库、不读文件、不看当前时间、不用随机数。
+  2. 封闭取值域：每一项只允许取文档定义的那几个档位值，其余一律 ValueError，
+     不允许「差不多给 7 分」——插值是分档不稳的根源。
+  3. 口径唯一来源：常量块与 `references/scoring-rubric.md` 第一、三、四、五节一一对应，
+     改权重必须两边同时改，并跑 `--selftest`。
+
+用法：
+    from score import score
+    score(gs="G", purple=40, fund="double_in", board=10, hardtech=5,
+          leader=10, lhb=5, winrate=2)
+
+命令行自检（验收用）：
+    D:/Python3.11/python.exe score.py --selftest
+"""
+
+from __future__ import annotations
+
+# ---------------------------------------------------------------- 口径常量 --
+# 共振三要素（scoring-rubric 第一节）——改动需同步文档并重跑校准
+GS_POINTS = {"G": 15, "": 0, "S": -30}
+FUND_POINTS = {"double_in": 20, "single_in": 12, "double_out": -15}
+
+# 二次精筛五个加分项（scoring-rubric 第一节 2.）——只允许取这三档，不插值
+REFINE_ANCHORS = {
+    "board":     {"label": "板块持续性与主线赛道", "max": 10, "anchors": (0, 6, 10)},
+    "hardtech":  {"label": "硬科技主线加权",       "max": 5,  "anchors": (0, 3, 5)},
+    "leader":    {"label": "主力抱团度/龙头潜力",  "max": 10, "anchors": (0, 6, 10)},
+    "lhb":       {"label": "龙虎点睛情绪/游资效应", "max": 10, "anchors": (0, 5, 10)},
+    "winrate":   {"label": "历史回测胜率",         "max": 5,  "anchors": (0, 2, 5)},
+}
+REFINE_MAX = sum(v["max"] for v in REFINE_ANCHORS.values())   # 40
+
+# 负面减分项（scoring-rubric 第一节减分表）
+PENALTY = {"continuous_outflow": 15, "high_volume": 10, "bad_news": 15}
+PENALTY_LABEL = {
+    "continuous_outflow": "持续资金流出（连续≥3日同向）",
+    "high_volume": "高位放量",
+    "bad_news": "利空公告",
+}
+
+# 档位门槛（scoring-rubric 第七节 6. 动态门槛）
+A_THRESHOLDS = {"strong": 65, "neutral": 70, "weak": 75}
+B_THRESHOLD = 50
+GRADE_ORDER = {"A": 3, "B": 2, "C": 1}
+GRADE_RANK_TO_LETTER = {3: "A", 2: "B", 1: "C"}
+
+TOTAL_MAX = 90          # 50 共振上限 + 40 精筛上限
+TOTAL_MIN = 0
+
+
+def purple_points(active: float) -> int:
+    """紫柱活跃度 → 分值（15 / 8 / 3 / 0）。三档按实测净额拉开，不是均分。"""
+    if active is None:
+        return 0
+    if active >= 68:
+        return 15
+    if active >= 30:
+        return 8
+    if active > 0:
+        return 3
+    return 0
+
+
+def _check_anchor(key: str, value) -> int:
+    spec = REFINE_ANCHORS[key]
+    if value is None:
+        raise ValueError(f"精筛项 {key}（{spec['label']}）必须显式给分，不允许缺省")
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"精筛项 {key} 必须是整数，收到 {value!r}")
+    if value not in spec["anchors"]:
+        raise ValueError(
+            f"精筛项 {key}（{spec['label']}）只允许取 {spec['anchors']}，收到 {value}；"
+            f"不插值——插值会让同一份证据得到不同分"
+        )
+    return value
+
+
+def refine_points(board=0, hardtech=0, leader=0, lhb=0, winrate=0) -> int:
+    """二次精筛五项相加，0~40。每项只接受文档定义的锚点值。"""
+    vals = {
+        "board": _check_anchor("board", board),
+        "hardtech": _check_anchor("hardtech", hardtech),
+        "leader": _check_anchor("leader", leader),
+        "lhb": _check_anchor("lhb", lhb),
+        "winrate": _check_anchor("winrate", winrate),
+    }
+    total = sum(vals.values())
+    assert 0 <= total <= REFINE_MAX, f"精筛分越界：{total}"
+    return total
+
+
+def score(
+    *,
+    gs: str,
+    purple: float,
+    fund: str,
+    board: int = 0,
+    hardtech: int = 0,
+    leader: int = 0,
+    lhb: int = 0,
+    winrate: int = 0,
+    purple_chg5=None,
+    continuous_outflow: bool = False,
+    high_volume: bool = False,
+    pure_theme: bool = False,
+    no_fundamentals: bool = False,
+    bad_news: bool = False,
+    market: str = "neutral",
+    a_threshold: int = None,
+) -> dict:
+    """给一只标的打分。参数全部是读数，函数内不含任何判断性猜测。
+
+    必填：gs（"G"/""/"S"）、purple（紫柱活跃度数值）、fund
+         （"double_in"/"single_in"/"double_out"）
+    精筛：board/hardtech/leader/lhb/winrate，只能取各自锚点值
+    负面：continuous_outflow / high_volume / pure_theme+no_fundamentals / bad_news
+    环境：market（"strong"/"neutral"/"weak"）或直接给 a_threshold 覆盖
+
+    返回 dict：共振分、精筛分、扣分、总分（clamp 0~90）、档位、降级规则与原因。
+    """
+    # ---------------- 入参校验 ----------------
+    if gs not in GS_POINTS:
+        raise ValueError(f"gs 只接受 'G' / '' / 'S'，收到 {gs!r}")
+    if fund not in FUND_POINTS:
+        raise ValueError(f"fund 只接受 'double_in'/'single_in'/'double_out'，收到 {fund!r}")
+    if a_threshold is None:
+        if market not in A_THRESHOLDS:
+            raise ValueError(f"market 只接受 {list(A_THRESHOLDS)}，收到 {market!r}")
+        a_threshold = A_THRESHOLDS[market]
+    else:
+        if not isinstance(a_threshold, int) or isinstance(a_threshold, bool):
+            raise ValueError(f"a_threshold 必须是整数，收到 {a_threshold!r}")
+
+    # ---------------- 1. 共振基础分（0~50，可为负） ----------------
+    gs_pts = GS_POINTS[gs]
+    pur_pts = purple_points(purple)
+    fund_pts = FUND_POINTS[fund]
+    resonance = gs_pts + pur_pts + fund_pts
+
+    # ---------------- 2. 二次精筛分（0~40） ----------------
+    refine = refine_points(board, hardtech, leader, lhb, winrate)
+
+    # ---------------- 3. 负面扣分 ----------------
+    pen_items = []
+    penalty = 0
+    for key, hit in (("continuous_outflow", continuous_outflow),
+                     ("high_volume", high_volume),
+                     ("bad_news", bad_news)):
+        if hit:
+            penalty += PENALTY[key]
+            pen_items.append(PENALTY_LABEL[key])
+
+    raw_total = resonance + refine - penalty
+    total = max(TOTAL_MIN, min(TOTAL_MAX, raw_total))
+
+    # ---------------- 4. 按总分定档（不含降级） ----------------
+    if total >= a_threshold:
+        base_grade = "A"
+    elif total >= B_THRESHOLD:
+        base_grade = "B"
+    else:
+        base_grade = "C"
+
+    # ---------------- 5. 强制降级：第四节，命中即止，只降一次 ----------------
+    reasons = []
+    rule = None
+    target = None          # 降级目标档；None 表示不降级
+    b_low = False          # 是否压到「B 档末位」
+
+    # 第三节 C 档定义里的硬条件：持续资金流出（不是第四节降级规则，但同效）
+    if continuous_outflow:
+        rule, target = "R0", "C"
+        reasons.append("持续资金流出 → C 档（第三节 C 档硬条件，非第四节降级规则）")
+
+    # 第四节 1：S + 紫柱走弱
+    if target is None and gs == "S" and purple_chg5 is not None and purple_chg5 < 0:
+        rule, target = "R1", "C"
+        reasons.append(
+            f"S 信号 + 紫柱走弱（活跃度5日变化 {purple_chg5:+.0f} < 0）→ 直接 C 档｜"
+            f"全部检验中唯一 |t|≥2 的组合（占16.1%=433/2694，5日超额 −0.68%，t=−2.04）"
+        )
+
+    # 第四节 2：S 单独
+    if target is None and gs == "S":
+        rule, target = "R2", "C"
+        reasons.append("存在 S 信号 → 直接 C 档（5日净 −0.64%，t=−1.87；见第四节限定说明）")
+
+    # 第四节 3 / 4：高位放量族。
+    # 文档里 3 在前 4 在后，但 4 的条件（纯题材+无基本面+高位放量）严格包含 3 的触发条件，
+    # 若严格先判 3，「命中即止」会让第 4 条永远不可达（死规则）。故合并为一个判定点，
+    # 由更具体的第 4 条优先——这不是改顺序，是让第 4 条不失效。
+    if target is None and high_volume:
+        if pure_theme and no_fundamentals:
+            rule = "R4"
+            if base_grade == "A":
+                target = "C"
+                reasons.append("纯题材 + 无基本面 + 高位放量 → 压到 C 档（接力风险高）")
+            else:
+                target = "B"
+                b_low = True
+                reasons.append("纯题材 + 无基本面 + 高位放量 → 压到 B 档末位（接力风险高）")
+        else:
+            rule = "R3"
+            target = "B"
+            reasons.append("命中高位放量强特征 → A 档降 B 档，标 ⚠️情绪风险")
+
+    # ---------------- 6. 落地档位（只能降不能升） ----------------
+    if target is None:
+        grade = base_grade
+        downgraded = False
+    else:
+        grade = GRADE_RANK_TO_LETTER[min(GRADE_ORDER[base_grade], GRADE_ORDER[target])]
+        downgraded = grade != base_grade
+
+    if gs == "S" and not any("S 信号" in r for r in reasons):
+        # S 一定在 C：即便降级规则没触发（例如同时命中持续流出，R0 先拿走），也要留痕
+        reasons.append("存在 S 信号 → 不高于 C 档")
+
+    return {
+        "gs": gs,
+        "purple": purple,
+        "fund": fund,
+        "resonance": resonance,
+        "resonance_detail": {"gs": gs_pts, "purple": pur_pts, "fund": fund_pts},
+        "refine": refine,
+        "refine_detail": {"board": board, "hardtech": hardtech,
+                          "leader": leader, "lhb": lhb, "winrate": winrate},
+        "penalty": -penalty,
+        "penalty_detail": pen_items,
+        "raw_total": raw_total,
+        "clamped": raw_total != total,
+        "total": total,
+        "a_threshold": a_threshold,
+        "base_grade": base_grade,
+        "grade": grade,
+        "downgraded": downgraded,
+        "downgrade_rule": rule,
+        "b_low": b_low,
+        "reasons": reasons,
+    }
+
+
+def format_result(r: dict) -> str:
+    """一行式摘要，便于贴进报告或对比两次运行。"""
+    d = r["resonance_detail"]
+    comp = f"共振 {r['resonance']}（GS {d['gs']:+d} / 紫柱 {d['purple']:+d} / 资金 {d['fund']:+d}）"
+    comp += f" + 精筛 {r['refine']}"
+    if r["penalty"]:
+        comp += f" − 扣分 {abs(r['penalty'])}"
+    tail = f" = {r['total']} 分 → {r['grade']} 档"
+    if r["clamped"]:
+        tail += f"（原始 {r['raw_total']}，已夹到 0~90）"
+    if r["downgraded"]:
+        tail += f"｜降级 {r['base_grade']}→{r['grade']}（{r['downgrade_rule']}）"
+    if r["b_low"]:
+        tail += "｜B 档末位"
+    return comp + tail
+
+
+# --------------------------------------------------------------- 自检用例 --
+# 覆盖：A / B / C / R2(S 强制) / R1(S+紫柱走弱) / R3(高位放量降 A→B)
+# 以及 SKILL.md 的算例（43 + 32 = 75 → A）
+SELFTEST_CASES = [
+    {
+        "name": "用例1 A档",
+        "kwargs": dict(gs="G", purple=72, fund="double_in",
+                       board=10, hardtech=5, leader=10, lhb=5, winrate=2),
+        "expect_total": 82, "expect_grade": "A", "expect_rule": None,
+    },
+    {
+        "name": "用例2 B档",
+        "kwargs": dict(gs="G", purple=45, fund="single_in",
+                       board=0, hardtech=3, leader=10, lhb=5, winrate=0),
+        "expect_total": 53, "expect_grade": "B", "expect_rule": None,
+    },
+    {
+        "name": "用例3 C档",
+        "kwargs": dict(gs="", purple=12, fund="double_out",
+                       board=0, hardtech=0, leader=0, lhb=0, winrate=0),
+        "expect_total": 0, "expect_grade": "C", "expect_rule": None,
+    },
+    {
+        "name": "用例4 S强制降级(R2)",
+        "kwargs": dict(gs="S", purple=72, fund="double_in",
+                       board=10, hardtech=5, leader=10, lhb=10, winrate=5),
+        "expect_total": 45, "expect_grade": "C", "expect_rule": "R2",
+    },
+    {
+        "name": "用例5 S+紫柱走弱(R1)",
+        "kwargs": dict(gs="S", purple=60, fund="single_in", purple_chg5=-4,
+                       board=10, hardtech=5, leader=10, lhb=10, winrate=5),
+        "expect_total": 30, "expect_grade": "C", "expect_rule": "R1",
+    },
+    {
+        "name": "用例6 高位放量A降B(R3)",
+        "kwargs": dict(gs="G", purple=72, fund="double_in", high_volume=True,
+                       board=10, hardtech=5, leader=10, lhb=10, winrate=5),
+        "expect_total": 80, "expect_grade": "B", "expect_rule": "R3",
+    },
+    {
+        "name": "算例 SKILL.md 43+32=75",
+        "kwargs": dict(gs="G", purple=40, fund="double_in",
+                       board=10, hardtech=5, leader=10, lhb=5, winrate=2),
+        "expect_total": 75, "expect_grade": "A", "expect_rule": None,
+    },
+    {
+        "name": "用例7 纯题材高位放量(R4)",
+        "kwargs": dict(gs="G", purple=72, fund="double_in", high_volume=True,
+                       pure_theme=True, no_fundamentals=True,
+                       board=10, hardtech=5, leader=10, lhb=10, winrate=5),
+        "expect_total": 80, "expect_grade": "C", "expect_rule": "R4",
+    },
+]
+
+
+def _selftest() -> int:
+    ok = True
+    print(f"{'用例':24s} {'共振':>4s} {'精筛':>4s} {'扣分':>4s} {'总分':>4s} "
+          f"{'档位':>4s} {'规则':>4s}  判定")
+    print("-" * 96)
+    for c in SELFTEST_CASES:
+        # 连跑两次，验证确定性
+        r1 = score(**c["kwargs"])
+        r2 = score(**c["kwargs"])
+        same = r1 == r2
+        pass_case = (
+            same
+            and r1["total"] == c["expect_total"]
+            and r1["grade"] == c["expect_grade"]
+            and r1["downgrade_rule"] == c["expect_rule"]
+        )
+        ok = ok and pass_case
+        mark = "PASS" if pass_case else "FAIL"
+        detail = []
+        if not same:
+            detail.append("两次运行不一致")
+        if r1["total"] != c["expect_total"]:
+            detail.append(f"总分 {r1['total']}≠{c['expect_total']}")
+        if r1["grade"] != c["expect_grade"]:
+            detail.append(f"档位 {r1['grade']}≠{c['expect_grade']}")
+        if r1["downgrade_rule"] != c["expect_rule"]:
+            detail.append(f"规则 {r1['downgrade_rule']}≠{c['expect_rule']}")
+        print(f"{c['name']:24s} {r1['resonance']:>4d} {r1['refine']:>4d} "
+              f"{r1['penalty']:>4d} {r1['total']:>4d} {r1['grade']:>4s} "
+              f"{str(r1['downgrade_rule'] or '-'):>4s}  {mark} "
+              f"{'｜' + '，'.join(detail) if detail else ''}")
+
+    print("-" * 96)
+    # 逐条打印详细构成，便于人工核对
+    for c in SELFTEST_CASES:
+        r = score(**c["kwargs"])
+        print(f"\n[{c['name']}] {format_result(r)}")
+        for reason in r["reasons"]:
+            print(f"    降级原因：{reason}")
+
+    # 非法输入必须被拒（防止「差不多给 7 分」）
+    print("\n入参校验（应全部抛出 ValueError）：")
+    bad_inputs = [
+        ("精筛给 7 分（非锚点）", dict(gs="G", purple=40, fund="double_in", board=7)),
+        ("gs 给 'g'", dict(gs="g", purple=40, fund="double_in")),
+        ("fund 给 'net_in'", dict(gs="G", purple=40, fund="net_in")),
+    ]
+    for label, kwargs in bad_inputs:
+        try:
+            score(**kwargs)
+            print(f"  {label:22s} 未拦截 → FAIL")
+            ok = False
+        except ValueError as exc:
+            print(f"  {label:22s} 已拦截 PASS（{str(exc)[:44]}…）")
+
+    # 结构性事实：S 信号的分数天花板。若它本就够不到 B 档，R2 只起「留痕+权重变更后的保险」作用，
+    # 不代表它此刻在数值上改变了档位。这个数必须随权重变化重算，不能当永久结论。
+    s_ceiling = GS_POINTS["S"] + max(purple_points(p) for p in (0, 1, 30, 68)) \
+        + max(FUND_POINTS.values()) + REFINE_MAX
+    print(f"\nS 信号分数天花板 = {GS_POINTS['S']} (GS) + 15 (紫柱满分) + 20 (资金满分) + {REFINE_MAX} (精筛满分)"
+          f" = {s_ceiling} 分，B 档门槛 {B_THRESHOLD} 分。")
+    if s_ceiling < B_THRESHOLD:
+        print(f"  → 当前权重下 S 不可能靠总分进 B，R2「S 强制 C」在数值上是冗余的，"
+              f"实际作用是记录更强理由 + 权重改动后的保险。")
+    else:
+        print(f"  → S 靠总分可达 {s_ceiling} 分，R2 的强制降档是必要的，不能删。")
+
+    print("\n" + ("全部通过" if ok else "存在失败项"))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    import sys
+
+    if "--selftest" in sys.argv:
+        raise SystemExit(_selftest())
+    print(__doc__)
