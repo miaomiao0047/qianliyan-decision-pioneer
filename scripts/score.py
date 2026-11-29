@@ -52,14 +52,35 @@ PENALTY_LABEL = {
     "bad_news": "利空公告",
 }
 
-# 第四节第 3 条的三个「强特征」——任一命中即 A 降 B（标 ⚠️情绪风险）。
-# 这是「追高」风险的三条独立证据线，缺一条不构成豁免：缩量新高、天量滞涨、
-# 五天暴涨三成，都是典型的接力盘将尽形态，不必三条同时成立。
+# 第四节第 3 条的「追高强特征」——任一命中即 A 降 B（标 ⚠️情绪风险）。
+# 四个读数各自独立：能拿到数值的（涨幅、乖离）把**数值**传进来，由脚本按阈值判定，
+# 不要让调用方在外部先比一遍再合并成布尔——那样「谁被判了、判的什么」就无从追溯。
+# 高位/放量用布尔（位置分位要 250 根历史、量比要当日量，调用方算完只剩一个结论）。
+SURGE_5D_PCT = 30.0     # 5 日涨幅 > 30%（第七节 5. 叠加条件）
+BIAS_20_PCT = 15.0      # 20 日乖离率 > 15%（同上）
 RISK_FEATURES = (
     ("high_position", "高位（收盘处近一年 ≥80% 分位）"),
     ("high_volume", "放量（当日量 > 20 日均量 2 倍）"),
-    ("surge_5d", "短期暴涨（5 日涨幅 > 30%）"),
 )
+
+# 情绪周期六阶段 → 候选池处理（scoring-rubric 第七节 1.）
+# ceiling 是**单票可判定**的那部分：该阶段下 A 档还能不能存在。
+# cap 是**池级**只数上限，脚本只把它传出去，排序截断由调用方在第二步按总分执行——
+# 单票函数看不见同批其它候选，「压到 1 只」这种事它物理上做不到，装懂反而会算错。
+EMOTION_PHASES = {
+    "冰点": {"ceiling": "B", "cap": 1,    "rule": "E2", "no_entry": False,
+             "note": "冰点：A 档清空，候选池压到 1 只（cap=1），只做极少量试探"},
+    "启动": {"ceiling": "A", "cap": 3,    "rule": None, "no_entry": False,
+             "note": "启动：A 档保留，候选池上限 2~3 只（cap=3）"},
+    "主升": {"ceiling": "A", "cap": 5,    "rule": None, "no_entry": False,
+             "note": "主升：A 档保留，候选池上限 3~5 只（cap=5）"},
+    "高潮": {"ceiling": "B", "cap": None, "rule": "E3", "no_entry": False,
+             "note": "高潮：A 档降一档 + 追高惩罚标记"},
+    "退潮": {"ceiling": "B", "cap": 0,    "rule": "E1", "no_entry": True,
+             "note": "退潮：只出不进，A 档清空（cap=0）"},
+    "修复": {"ceiling": "A", "cap": None, "rule": None, "no_entry": False,
+             "note": "修复：重新试探，A 档保留"},
+}
 
 # 档位门槛（scoring-rubric 第七节 6. 动态门槛）
 A_THRESHOLDS = {"strong": 65, "neutral": 70, "weak": 75}
@@ -112,6 +133,42 @@ def refine_points(board=0, hardtech=0, leader=0, lhb=0, winrate=0) -> int:
     return total
 
 
+def _check_pct(name: str, value):
+    """涨幅/乖离率这类百分数入参：**传百分数**（30.5 = +30.5%），不是小数。
+
+    单位在文档、docstring、自检用例里各写一遍，就怕有人传 0.305——
+    那会被当成 +0.305%，静默不触发，比报错更坏。所以范围校验只挡明显错的，
+    真正靠 reason 里回显原值兜底：报告里看到「5 日涨幅 +0.3%」就知道传错了单位。
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} 必须是数值（百分数，如 30.5 表示 +30.5%）或 None，收到 {value!r}")
+    v = float(value)
+    if not (-100.0 <= v <= 1000.0):
+        raise ValueError(f"{name} = {v} 超出合理区间 [-100, 1000]（单位是百分数，不是小数）")
+    return v
+
+
+def detect_risk_hits(high_position=False, high_volume=False, surge_5d=None, bias_20=None):
+    """第四节第 3 条：返回命中的追高强特征 [(键, 说明)]，空列表表示未命中。
+
+    数值项在这里就地按阈值判定，命中说明里带上**原值**，报告能看出「差多少」。
+    """
+    hits = []
+    flags = {"high_position": high_position, "high_volume": high_volume}
+    for key, label in RISK_FEATURES:
+        if flags[key]:
+            hits.append((key, label))
+    s = _check_pct("surge_5d", surge_5d)
+    if s is not None and s > SURGE_5D_PCT:
+        hits.append(("surge_5d", f"短期暴涨（5 日涨幅 {s:+.1f}% > {SURGE_5D_PCT:.0f}%）"))
+    b = _check_pct("bias_20", bias_20)
+    if b is not None and b > BIAS_20_PCT:
+        hits.append(("bias_20", f"乖离过大（20 日乖离率 {b:+.1f}% > {BIAS_20_PCT:.0f}%）"))
+    return hits
+
+
 def score(
     *,
     gs: str,
@@ -124,26 +181,35 @@ def score(
     winrate: int = 0,
     purple_chg5=None,
     continuous_outflow: bool = False,
+    high_position: bool = False,
     high_volume: bool = False,
+    surge_5d=None,
+    bias_20=None,
     pure_theme: bool = False,
     no_fundamentals: bool = False,
     bad_news: bool = False,
-    high_position: bool = False,
-    surge_5d: bool = False,
     market: str = "neutral",
     a_threshold: int = None,
+    emotion_phase: str = None,
 ) -> dict:
     """给一只标的打分。参数全部是读数，函数内不含任何判断性猜测。
 
     必填：gs（"G"/""/"S"）、purple（紫柱活跃度数值）、fund
          （"double_in"/"single_in"/"double_out"）
     精筛：board/hardtech/leader/lhb/winrate，只能取各自锚点值
-    负面：continuous_outflow / bad_news / 追高三读数 high_position、high_volume、surge_5d
-         （追高三个读数是**独立**的：降级看任一命中，扣分要看 high_position 与 high_volume 同时成立）
+    负面：continuous_outflow / bad_news / high_position / high_volume
+    追高数值：surge_5d / bias_20 —— **传百分数**（30.5 = +30.5%，不是 0.305），
+         由本函数按 30% / 15% 阈值判定，不要在外面先比完再塞布尔
     题材：pure_theme + no_fundamentals（配合高位放量触发第 4 条）
-    环境：market（"strong"/"neutral"/"weak"）或直接给 a_threshold 覆盖
+    环境：market（"strong"/"neutral"/"weak"）→ A 档门槛 65/70/75，
+         或直接给 a_threshold 覆盖
+    情绪：emotion_phase（"冰点"/"启动"/"主升"/"高潮"/"退潮"/"修复"）——第六个参数，
+         按第七节六阶段表把**单票可判定**的候选池规则落下来（降档/清空 A），
+         并按阶段给出 pool_cap（池级只数上限，由调用方排序截断）。
+         传 None 表示不做情绪缩放，此时结果与纯总分定档一致。
 
-    返回 dict：共振分、精筛分、扣分、总分（clamp 0~90）、档位、降级规则与原因。
+    返回 dict：共振分、精筛分、扣分、总分（clamp 0~90）、档位、
+             基础档位、降级规则与原因、情绪规则与 pool_cap。
     """
     # ---------------- 入参校验 ----------------
     if gs not in GS_POINTS:
@@ -157,6 +223,10 @@ def score(
     else:
         if not isinstance(a_threshold, int) or isinstance(a_threshold, bool):
             raise ValueError(f"a_threshold 必须是整数，收到 {a_threshold!r}")
+    if emotion_phase is not None and emotion_phase not in EMOTION_PHASES:
+        raise ValueError(
+            f"emotion_phase 只接受 {list(EMOTION_PHASES)} 或 None，收到 {emotion_phase!r}"
+        )
 
     # ---------------- 1. 共振基础分（0~50，可为负） ----------------
     gs_pts = GS_POINTS[gs]
@@ -167,7 +237,9 @@ def score(
     # ---------------- 2. 二次精筛分（0~40） ----------------
     refine = refine_points(board, hardtech, leader, lhb, winrate)
 
-    # ---------------- 3. 负面扣分 ----------------
+    # ---------------- 3. 追高强特征 + 负面扣分 ----------------
+    # 追高特征在这里一次算清（第四节 3 与情绪层 E3 都要用）。
+    hits = detect_risk_hits(high_position, high_volume, surge_5d, bias_20)
     # 减分表的「高位放量」是合取：两个条件都满足才扣 10 分。
     high_volume_combo = bool(high_position and high_volume)
     pen_items = []
@@ -190,12 +262,39 @@ def score(
     else:
         base_grade = "C"
 
-    # ---------------- 5. 强制降级：第四节，命中即止，只降一次 ----------------
+    # ---------------- 5. 情绪周期层（市场级，先于个股级规则） ----------------
+    # 作用方式是把 A 档的**天花板**压下来，而不是取代 R0~R4：
+    # 退潮期里一只持续资金流出的票仍然必须进 C，不能被「情绪只降到 B」兜住。
     reasons = []
-    rule = None
-    target = None          # 降级目标档；None 表示不降级
+    rule = None            # 个股级规则（R0~R4）
+    target = None          # 个股级降级目标
     b_low = False          # 是否压到「B 档末位」
+    env_rule = None
+    pool_cap = None
+    emotion_note = None
+    no_new_entry = False
+    cur_grade = base_grade
 
+    if emotion_phase is not None:
+        spec = EMOTION_PHASES[emotion_phase]
+        env_rule = spec["rule"]
+        pool_cap = spec["cap"]
+        emotion_note = spec["note"]
+        no_new_entry = bool(spec.get("no_entry", False))
+        if spec["ceiling"] == "B" and cur_grade == "A":
+            cur_grade = "B"
+            tail = f"；同时命中追高特征：{'、'.join(lbl for _, lbl in hits)}" if hits else ""
+            reasons.append(
+                f"情绪周期={emotion_phase}（{env_rule}）：A 档天花板压到 B → "
+                f"{'降一档' if env_rule == 'E3' else 'A 档清空'}"
+                f"{'，标追高惩罚' if env_rule == 'E3' else ''}{tail}"
+            )
+        elif spec["ceiling"] == "B":
+            reasons.append(
+                f"情绪周期={emotion_phase}（{env_rule}）：本已在 {cur_grade} 档，A 档天花板规则不改变档位"
+            )
+
+    # ---------------- 6. 个股级强制降级：第四节，命中即止，只降一次 ----------------
     # 第三节 C 档定义里的硬条件：持续资金流出（不是第四节降级规则，但同效）
     if continuous_outflow:
         rule, target = "R0", "C"
@@ -219,45 +318,40 @@ def score(
     # 若严格先判 3，「命中即止」会让第 4 条永远不可达（死规则）。故合并为一个判定点，
     # 由更具体的第 4 条优先——这不是改顺序，是让第 4 条不失效。
     #
-    # 宽严差异（2026-11-29 修正）：第 3 条看「高位 / 放量 / 短期暴涨**任一**」，
+    # 宽严差异（2026-11-29 修正）：第 3 条看「高位 / 放量 / 暴涨 / 乖离**任一**」，
     # 第 4 条看「高位放量」这个**合取组合**。此前本脚本两条都按 high_volume 单布尔实现，
     # 结果只有「量比>2」才算命中，缩量新高与 5 日暴涨三成的票全部漏判——比文档偏宽。
-    # 现在三个读数各自独立传入，由这里按文档口径组合。
-    risk_hits = [label for key, label in RISK_FEATURES
-                 if {"high_position": high_position,
-                     "high_volume": high_volume,
-                     "surge_5d": surge_5d}[key]]
+    # 现在四个读数各自独立传入，由 detect_risk_hits 按文档口径组合。
+    hit_labels = [lbl for _, lbl in hits]
 
-    if target is None and risk_hits:
+    if target is None and hit_labels:
         if pure_theme and no_fundamentals and high_volume_combo:
             rule = "R4"
-            if base_grade == "A":
+            if cur_grade == "A":
                 target = "C"
                 reasons.append("纯题材 + 无基本面 + 高位放量 → 压到 C 档（接力风险高）")
-            elif base_grade == "B":
-                target = "B"
+            elif cur_grade == "B":
+                # 只有确实能从上一档压下来时，才说「压到 B 档末位」
                 b_low = True
                 reasons.append("纯题材 + 无基本面 + 高位放量 → 压到 B 档末位（接力风险高）")
             else:
-                target = "C"
-                reasons.append("纯题材 + 无基本面 + 高位放量 → 本已在 C 档，标记「情绪博弈、接力风险高」")
-        elif base_grade == "A":
+                # 本来就是 C：档位由取最小值兜住，话说成「压到 B 档末位」就是假话
+                reasons.append("纯题材 + 无基本面 + 高位放量 → 已在 C 档，维持（情绪博弈、接力风险高）")
+        elif cur_grade == "A":
             rule = "R3"
             target = "B"
-            reasons.append(f"命中追高强特征：{'、'.join(risk_hits)} → A 档降 B 档，标 ⚠️情绪风险")
+            reasons.append(f"命中追高强特征：{'、'.join(hit_labels)} → A 档降 B 档，标 ⚠️情绪风险")
         else:
             # 第 3 条写的是「A 降 B」。票本来就在 B/C 档时没有可降的档位，
             # 不能记成 R3——那会让「降级规则」这一列全是噪声，分不清谁真被降了。
             # 但风险事实要留痕，写进 reasons，报告里照样标 ⚠️情绪风险。
-            reasons.append(f"命中追高强特征：{'、'.join(risk_hits)} → 本已在 {base_grade} 档，不触发降级，标注 ⚠️情绪风险")
+            reasons.append(f"命中追高强特征：{'、'.join(hit_labels)} → 本已在 {cur_grade} 档，不触发降级，标注 ⚠️情绪风险")
 
-    # ---------------- 6. 落地档位（只能降不能升） ----------------
-    if target is None:
-        grade = base_grade
-        downgraded = False
-    else:
-        grade = GRADE_RANK_TO_LETTER[min(GRADE_ORDER[base_grade], GRADE_ORDER[target])]
-        downgraded = grade != base_grade
+    # ---------------- 7. 落地档位（只能降不能升，取最低者） ----------------
+    grade = cur_grade if target is None else \
+        GRADE_RANK_TO_LETTER[min(GRADE_ORDER[cur_grade], GRADE_ORDER[target])]
+    downgraded = grade != base_grade
+    binding_rule = rule or (env_rule if grade != base_grade else None)
 
     if gs == "S" and not any("S 信号" in r for r in reasons):
         # S 一定在 C：即便降级规则没触发（例如同时命中持续流出，R0 先拿走），也要留痕
@@ -281,10 +375,15 @@ def score(
         "base_grade": base_grade,
         "grade": grade,
         "downgraded": downgraded,
-        "downgrade_rule": rule,
+        "downgrade_rule": binding_rule,
         "b_low": b_low,
-        "risk_flags": risk_hits,
+        "risk_flags": hit_labels,
         "high_volume_combo": high_volume_combo,
+        "emotion_phase": emotion_phase,
+        "emotion_rule": env_rule,
+        "emotion_note": emotion_note,
+        "pool_cap": pool_cap,
+        "no_new_entry": no_new_entry,
         "reasons": reasons,
     }
 
@@ -303,15 +402,26 @@ def format_result(r: dict) -> str:
         tail += f"｜降级 {r['base_grade']}→{r['grade']}（{r['downgrade_rule']}）"
     if r["b_low"]:
         tail += "｜B 档末位"
+    if r["emotion_phase"]:
+        cap = r["pool_cap"]
+        tail += f"｜情绪={r['emotion_phase']}" + (f"／池上限 {cap}" if cap is not None else "")
     return comp + tail
 
 
 # --------------------------------------------------------------- 自检用例 --
 # 覆盖：A / B / C / R2(S 强制) / R1(S+紫柱走弱) / R3(追高强特征任一命中) /
-#       R4(纯题材高位放量) / 资金不可得
+#       R4(纯题材高位放量，A/B/C 三个起点) / 资金不可得 /
+#       情绪周期六阶段各一条 / 追高数值入参两条（只超涨幅、只超乖离）
 # 以及 SKILL.md 的算例（43 + 32 = 75 → A）
+#
 # R3 特意拆成三条：高位+放量、仅高位不放量、仅 5 日暴涨。
-# 后两条是旧实现（按 high_volume 单布尔判）会漏掉的形态，留着防止改回去。
+# 后两条是 V1.4.0（按 high_volume 单布尔判）会漏掉的形态，留着防止改回去。
+
+# 情绪用例统一用这只：50 共振 + 26 精筛 = 76 分，弱市门槛 75 → 天然 A 档。
+# 换成别的分数就测不出「情绪把 A 压下来」这件事了。
+_EMO_BASE = dict(gs="G", purple=72, fund="double_in",
+                 board=10, hardtech=5, leader=6, lhb=5, winrate=0)
+
 SELFTEST_CASES = [
     {
         "name": "用例1 A档",
@@ -351,8 +461,7 @@ SELFTEST_CASES = [
         "expect_total": 80, "expect_grade": "B", "expect_rule": "R3",
     },
     {
-        # 这一条是 2026-11-29 修掉的那个漏判：缩量新高，只高位不放量。
-        # 旧实现按 high_volume 单布尔判，此形态既不扣分也不降级，会直接进 A。
+        # 2026-11-29 修掉的漏判：缩量新高，只高位不放量。
         "name": "用例6b 仅高位不放量(R3)",
         "kwargs": dict(gs="G", purple=72, fund="double_in",
                        high_position=True, high_volume=False,
@@ -360,12 +469,30 @@ SELFTEST_CASES = [
         "expect_total": 90, "expect_grade": "B", "expect_rule": "R3",
     },
     {
-        # 同理：5 日暴涨三成但没有天量、也不是年内新高，旧实现同样漏判。
-        "name": "用例6c 仅5日暴涨(R3)",
+        # 2026-11-29 第二条：只超 5 日涨幅（30.5% > 30%），量比与位置都不算。
+        "name": "用例6c 仅超5日涨幅(R3)",
         "kwargs": dict(gs="G", purple=72, fund="double_in",
-                       surge_5d=True,
+                       surge_5d=30.5,
                        board=10, hardtech=5, leader=10, lhb=10, winrate=5),
         "expect_total": 90, "expect_grade": "B", "expect_rule": "R3",
+        "expect_reason_contains": "5 日涨幅 +30.5% > 30%",
+    },
+    {
+        # 2026-11-29 第三条：只超 20 日乖离（15.8% > 15%），其余三项都不算。
+        "name": "用例6e 仅超20日乖离(R3)",
+        "kwargs": dict(gs="G", purple=72, fund="double_in",
+                       bias_20=15.8,
+                       board=10, hardtech=5, leader=10, lhb=10, winrate=5),
+        "expect_total": 90, "expect_grade": "B", "expect_rule": "R3",
+        "expect_reason_contains": "20 日乖离率 +15.8% > 15%",
+    },
+    {
+        # 差一点点不该触发：29.9% 与 14.9% 都在阈值内，必须仍是 A。
+        "name": "用例6f 追高未越阈值仍A",
+        "kwargs": dict(gs="G", purple=72, fund="double_in",
+                       surge_5d=29.9, bias_20=14.9,
+                       board=10, hardtech=5, leader=10, lhb=10, winrate=5),
+        "expect_total": 90, "expect_grade": "A", "expect_rule": None,
     },
     {
         # 第 3 条是「A 降 B」。本来就在 B 档的票不该被记成 R3——
@@ -392,6 +519,18 @@ SELFTEST_CASES = [
         "expect_total": 80, "expect_grade": "C", "expect_rule": "R4",
     },
     {
+        # 基础档位本来就是 C 的纯题材高位放量票：不能再声称「压到 B 档末位」，
+        # b_low 必须是 False，原因改写「已在 C 档，维持」。
+        "name": "用例7b R4基础C不称末位",
+        "kwargs": dict(gs="", purple=5, fund="single_in",
+                       high_position=True, high_volume=True,
+                       pure_theme=True, no_fundamentals=True,
+                       board=0, hardtech=0, leader=0, lhb=0, winrate=0),
+        "expect_total": 5, "expect_grade": "C", "expect_rule": "R4",
+        "expect_b_low": False,
+        "expect_reason_contains": "已在 C 档，维持",
+    },
+    {
         "name": "用例8 资金不可得(unknown)",
         "kwargs": dict(gs="G", purple=40, fund="unknown",
                        board=10, hardtech=5, leader=10, lhb=5, winrate=2),
@@ -399,12 +538,23 @@ SELFTEST_CASES = [
     },
 ]
 
+# 情绪周期六阶段：同一只 76 分 A 档票，只换 emotion_phase，看档位与 pool_cap 怎么动。
+# market 固定 weak（门槛 75），基准档位 A —— 否则测不出「情绪把 A 压下来」。
+EMOTION_CASES = [
+    {"phase": "冰点", "expect_grade": "B", "expect_rule": "E2", "expect_cap": 1},
+    {"phase": "启动", "expect_grade": "A", "expect_rule": None, "expect_cap": 3},
+    {"phase": "主升", "expect_grade": "A", "expect_rule": None, "expect_cap": 5},
+    {"phase": "高潮", "expect_grade": "B", "expect_rule": "E3", "expect_cap": None},
+    {"phase": "退潮", "expect_grade": "B", "expect_rule": "E1", "expect_cap": 0},
+    {"phase": "修复", "expect_grade": "A", "expect_rule": None, "expect_cap": None},
+]
+
 
 def _selftest() -> int:
     ok = True
-    print(f"{'用例':24s} {'共振':>4s} {'精筛':>4s} {'扣分':>4s} {'总分':>4s} "
+    print(f"{'用例':26s} {'共振':>4s} {'精筛':>4s} {'扣分':>4s} {'总分':>4s} "
           f"{'档位':>4s} {'规则':>4s}  判定")
-    print("-" * 96)
+    print("-" * 100)
     for c in SELFTEST_CASES:
         # 连跑两次，验证确定性
         r1 = score(**c["kwargs"])
@@ -419,6 +569,8 @@ def _selftest() -> int:
         kw = c.get("expect_reason_contains")
         if kw and not any(kw in r for r in r1["reasons"]):
             pass_case = False
+        if "expect_b_low" in c and r1["b_low"] != c["expect_b_low"]:
+            pass_case = False
         ok = ok and pass_case
         mark = "PASS" if pass_case else "FAIL"
         detail = []
@@ -432,18 +584,60 @@ def _selftest() -> int:
             detail.append(f"规则 {r1['downgrade_rule']}≠{c['expect_rule']}")
         if kw and not any(kw in r for r in r1["reasons"]):
             detail.append(f"原因缺「{kw}」")
-        print(f"{c['name']:24s} {r1['resonance']:>4d} {r1['refine']:>4d} "
+        if "expect_b_low" in c and r1["b_low"] != c["expect_b_low"]:
+            detail.append(f"b_low {r1['b_low']}≠{c['expect_b_low']}")
+        print(f"{c['name']:26s} {r1['resonance']:>4d} {r1['refine']:>4d} "
               f"{r1['penalty']:>4d} {r1['total']:>4d} {r1['grade']:>4s} "
               f"{str(r1['downgrade_rule'] or '-'):>4s}  {mark} "
               f"{'｜' + '，'.join(detail) if detail else ''}")
 
-    print("-" * 96)
+    # ---------------- 情绪周期六阶段 ----------------
+    print("-" * 100)
+    print("情绪周期六阶段（同一只 76 分 A 档票，market=weak 门槛 75，只换 emotion_phase）")
+    print(f"{'阶段':6s} {'基准':>4s} {'实际':>4s} {'规则':>4s} {'pool_cap':>8s} "
+          f"{'只出不进':>8s}  判定")
+    print("-" * 100)
+    for ec in EMOTION_CASES:
+        r = score(**{**_EMO_BASE, "market": "weak", "emotion_phase": ec["phase"]})
+        cap = "None" if r["pool_cap"] is None else str(r["pool_cap"])
+        ecap = "None" if ec["expect_cap"] is None else str(ec["expect_cap"])
+        pass_e = (
+            r["base_grade"] == "A"
+            and r["grade"] == ec["expect_grade"]
+            and r["downgrade_rule"] == ec["expect_rule"]
+            and (r["pool_cap"] == ec["expect_cap"])
+        )
+        ok = ok and pass_e
+        exp = "%s/%s/cap=%s" % (ec["expect_grade"], ec["expect_rule"], ecap)
+        print(f"{ec['phase']:6s} {r['base_grade']:>4s} {r['grade']:>4s} "
+              f"{str(r['downgrade_rule'] or '-'):>4s} {cap:>8s} "
+              f"{str(r['no_new_entry']):>8s}  {'PASS' if pass_e else 'FAIL'} "
+              f"{'' if pass_e else '｜期望 ' + exp}")
+
+    # 情绪与个股级规则不互相遮蔽：退潮期的一只持续流出票，仍必须进 C（不是 B）
+    print("\n情绪层与个股级规则叠加（退潮 + 持续流出，不能因为是 B 天花板就漏掉 C）：")
+    r = score(**{**_EMO_BASE, "market": "weak", "emotion_phase": "退潮",
+                 "continuous_outflow": True})
+    print(f"  档位 {r['grade']}（应为 C）规则 {r['downgrade_rule']} → "
+          f"{'PASS' if r['grade'] == 'C' else 'FAIL'}")
+    ok = ok and r["grade"] == "C"
+
+    print("-" * 100)
     # 逐条打印详细构成，便于人工核对
     for c in SELFTEST_CASES:
         r = score(**c["kwargs"])
         print(f"\n[{c['name']}] {format_result(r)}")
+        print(f"    字段：base_grade={r['base_grade']} grade={r['grade']} "
+              f"rule={r['downgrade_rule']} b_low={r['b_low']} "
+              f"risk_flags={r['risk_flags']}")
         for reason in r["reasons"]:
-            print(f"    降级原因：{reason}")
+            print(f"    规则/原因：{reason}")
+
+    for ec in EMOTION_CASES:
+        r = score(**{**_EMO_BASE, "market": "weak", "emotion_phase": ec["phase"]})
+        print(f"\n[情绪·{ec['phase']}] {format_result(r)}")
+        for reason in r["reasons"]:
+            print(f"    规则/原因：{reason}")
 
     # 非法输入必须被拒（防止「差不多给 7 分」）
     print("\n入参校验（应全部抛出 ValueError）：")
@@ -451,6 +645,9 @@ def _selftest() -> int:
         ("精筛给 7 分（非锚点）", dict(gs="G", purple=40, fund="double_in", board=7)),
         ("gs 给 'g'", dict(gs="g", purple=40, fund="double_in")),
         ("fund 给 'net_in'", dict(gs="G", purple=40, fund="net_in")),
+        ("emotion 给 '牛市'", dict(gs="G", purple=40, fund="double_in", emotion_phase="牛市")),
+        ("surge_5d 传布尔", dict(gs="G", purple=40, fund="double_in", surge_5d=True)),
+        ("surge_5d 超范围", dict(gs="G", purple=40, fund="double_in", surge_5d=1e6)),
     ]
     for label, kwargs in bad_inputs:
         try:
