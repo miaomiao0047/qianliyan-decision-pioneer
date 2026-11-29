@@ -84,13 +84,20 @@ python scripts/pipeline.py --out ./tmp --limit 12 --no-score
 > 已知限制：`--limit` 取的是主力净额前 N 只，涨停占比高（实测 12 只里 9 只被"买不进"剔掉），
 > 所以调试跑出来的候选数不代表真实规模，别据此判断池子大小。
 
-### 自检三件套（改完必跑）
+### 自检（改完必跑）
 
 ```bash
-python scripts/score.py --selftest            # 35 项
-python scripts/_market_phase.py --selftest    # 26 项
-python scripts/fetch_phase.py --selftest      # 15 项（离线）
+python scripts/score.py --selftest             # 35 项
+python scripts/_market_phase.py --selftest     # 26 项
+python scripts/fetch_phase.py --selftest       # 15 项（离线）
+python scripts/fetch_institution.py --selftest #  7 项（离线）
+python -m py_compile scripts/*.py              # 6 个脚本编译
 ```
+
+> 2026-11-29 21:41 按当前磁盘版本复跑：四个 `--selftest` 全绿（35 / 26 / 15 / 7，FAIL 计数均 0），
+> 6 个脚本 `py_compile` 全过（含用户新增的 `_refine.py`）；因子加载器侧 `_audit_mytt.py`
+> 71/71 函数齐全、数值一致，`_selfcheck_indicators.py` 全部通过。
+> `_refine.py` 没有独立 `--selftest`，改动后用 `py_compile` + `pipeline.py --limit N` 冒烟验证。
 
 ### 抱团项取数：`scripts/fetch_institution.py`（V1.5.2 补）
 
@@ -349,10 +356,30 @@ A 档门槛是**入参，不是常数**：强市 65 / 中性 70 / 弱市 75（`s
   读数缺失标 `missing` 并保持原 leader。技能版参数化 `--codes-file` / `--out`，可换批次复用。
   口径与两源冲突的处理见上面「抱团项取数」小节及 `scoring-rubric.md` 第二节。
 - **`scripts/pipeline.py`（全链路，2026-11-29 补）**：取数 → 六条硬过滤 → GS/紫柱复刻 →
-  资金判档 → 情绪阶段 → 打分分级，输出 `stage2.csv` / `score2.csv` / `run.log`。
+  资金判档 → 情绪阶段 → **精筛** → 打分分级，输出 `stage2.csv` / `score2.csv` / `run.log`。
   兄弟技能定位不写死：环境变量 `QLY_FACTOR_SCRIPTS` → 同目录 → 上级兄弟目录，找不到直接报错不静默降级。
-  ⚠️ 已知限制见 SKILL.md「运行环境」章节：它目前只传共振三项，精筛五项与 `pool_cap` 截断未接入，
-  所以「全链路」打出的分数天花板是 50，不会出 A 档；`classify_fund` 的 `single_out` 与
-  `score.py` 五档取值域也不对齐（会被异常分支跳过打分）——这两处待修，别拿它当最终分级结果。
+  **2026-11-29 21:20 修订（用户补全）**：`--phase-file` 已按 `_market_phase.REQUIRED_FIELDS`
+  白名单过滤，`fetch_phase.py --json` 多带的 `raw/date/prev_date` 不再触发 `TypeError`
+  （11/27 真实读数仍判「高潮 / E3」）；`_kwargs_from_row()` 已把精筛五项 + `dark` + 追高四项
+  传进 `score()`，`refine` 不再恒为 0。自检实测：完整入参 `total=86` / `refine=36`（突破旧 50 分天花板）；
+  联网冒烟（`--limit 6 --no-price`）`refine=17`、`board=6 / hardtech=5 / leader=6 / dark=中性`。
+  ⚠️ **仍存 4 处限制（2026-11-29 21:41 自检，未擅自改用户新增逻辑）**：
+  ① `classify_fund()` 在「明盘流出 + 暗盘不可得」时返回 `single_out`，不在 `score.py` 五档取值域内；
+     `score_frame()` 调它时**没有传 `dark_net`**，所以明盘流出的票全走这条路径 → 被异常分支跳过打分
+     （4 只离线 mock 中 2 只 `grade`/`total` 为 NaN，`error` 记 `ValueError: fund ... 收到 'single_out'`）。
+     修法：映射到 `double_out` / `divergent`，或把 `_refine` 算出的 `dark` 作为 `dark_net` 一并传入。
+  ② `pool_cap` 截断未接入：`score()` 返回的 `pool_cap` 没被调用方消费（冒烟输出 `pool_cap=nan`）。
+  ③ **暗盘折价口径与主批次不一致**：`_refine.dark_signal()` 用 `PREMIUM_RATIO < -0.5`（折价 >0.5%）
+     且只看 `disc_share >= 0.50`；主批次是 `DEEP_MIN=-10%` 深度折价，且另有「折价额 > 机构净买额」
+     这条判据。同一项目两套口径，跨批次比分前必须统一，别拿链路分直接和 11/27 批次报告对比。
+  ④ `_refine.leader_points()` 只判 +6（文档明写「+10 不判」），要拿 10 分档仍须跑
+     `fetch_institution.py`；`--limit` 取主力净额前 N 只，涨停剔除后样本极小（实测 6 只只剩 1 只），
+     不代表全市场分布。别把 pipeline 输出当成与 11/27 批次报告可比的最终分级。
+- **`scripts/_refine.py`（精筛取数端，2026-11-29 21:28 用户新增）**：给 stage2 表补
+  `industry/board/hardtech/leader/lhb/winrate/dark/追高四项` 共 17 列，全部走东财公开接口。
+  板块持续性按 496 个行业板块 8 根日 K 的横截面百分位判（0/6/10，带 1 小时磁盘缓存）；
+  硬科技是**关键词判定、非官方分类**；抱团只判 +6（+10 需要季报，源码注释写「不知道就别说」）；
+  龙虎榜与胜率带样本量下限。`attach()` 幂等（对已带精筛列的 CSV 先清旧列再重算）。
+  **无独立 `--selftest`**；改动后跑 `py_compile` + `pipeline.py --limit N` 冒烟。
 - `references/scoring-rubric.md`：综合得分计算公式、五维打分权重表、共振判定细则、A/B/C 分级阈值、强制降级规则、完整输出模板示例。**第七节为量化增强补全**（情绪周期六阶段 / 打板情绪复合分 / RPS 相对强度 / 技术评分六维 / 追高惩罚 / 动态门槛 / 龙虎榜后验），来源为 GitHub 开源项目 qstock · stock-picker · NiuCap，**2026-11-29 已逐条回源核验并按源码更正 10 处抄错**（详见该节开头的核验状态表）。**第八节是共振降权的证据**（Newey-West 显著性检验、扣成本净额、三条已否决方案），改动第一/三/四节前必读。执行打分前先读第七、八节
 - 依赖技能 `qianliyan-factor-loader`（千离眼因子数据加载器）：基础价量/估值因子统一取数入口，本技能在「数据源路由」中调用其 `get_live()`；两者为「数据层 → 策略层」的分层关系，非重复实现
