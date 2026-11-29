@@ -28,7 +28,23 @@ from __future__ import annotations
 GS_POINTS = {"G": 15, "": 0, "S": -30}
 # "unknown" = 该维度读不到（如暗盘数据取不到）。按 SKILL.md 的纪律：不可得则不加分，
 # 绝不用「大概是这样」去填一个数。它不等价于「空档」，报告里必须写明哪一项缺。
-FUND_POINTS = {"double_in": 20, "single_in": 12, "double_out": -15, "unknown": 0}
+#
+# 资金项四档（2026-11-29 由三档扩为四档，原因见下）：
+#   原先是 double_in / single_in / double_out 三档，暗盘只有「流入」能抬分（+12→+20），
+#   「流出」在数值上不产生任何后果——明盘流入 + 暗盘净卖被照旧记成 single_in 拿 12 分。
+#   实测代价：药明康德机构专用净卖 2.02 亿、三环集团净卖 2014 万、东方财富 100% 折价成交，
+#   三只分数一分没动，等于暗盘数据白取。
+#   新增 divergent（分歧）：明盘与暗盘**方向相反**时用，取负分——比同向双流出（−15）轻，
+#   因为明盘那边确实是流入的；但必须为负，否则「暗盘流出」永远只是备注、不是权重。
+FUND_POINTS = {
+    "double_in": 20,     # 明盘流入 + 暗盘流入
+    "single_in": 12,     # 明盘流入 + 暗盘中性 / 无大宗
+    "divergent": -5,     # 明盘与暗盘方向相反（任一方向相反都算）
+    "double_out": -15,   # 明盘流出 + 暗盘流出（同向）
+    "unknown": 0,        # 明盘不可得，无法判定方向
+}
+# 暗盘方向枚举（与 pass3_block.judge() 的 bk_dir 对应）
+DARK_DIRS = ("流入", "分歧", "中性", "流出", "无大宗")
 
 # 二次精筛五个加分项（scoring-rubric 第一节 2.）——只允许取这三档，不插值
 REFINE_ANCHORS = {
@@ -103,6 +119,42 @@ def purple_points(active: float) -> int:
     if active > 0:
         return 3
     return 0
+
+
+def merge_fund(fund: str, dark):
+    """把「调用方给的资金档」与「暗盘方向」合成最终资金档，并说明改没改。
+
+    设计原则：**暗盘只能把资金档往下压，只有一种情况能往上抬**——
+    明盘单边（single_in）+ 暗盘流入 → 双流入。这条是本次要修的 bug 里唯一有益的抬升，
+    而且它要求暗盘是真流入。
+
+    反过来，明盘流入碰上暗盘分歧/流出 → 一律降到 divergent。
+    这就是之前缺的那一步：暗盘流出原来只能当备注，现在进权重。
+
+    fund="unknown"（明盘没取到）时**不做任何合并**：明盘方向未知，
+    拿暗盘去猜明盘等于替它编一个方向，正是 11-29 修过的错。
+    """
+    if dark is None:
+        return fund, "未传暗盘方向，按调用方给的档位"
+    if dark not in DARK_DIRS:
+        raise ValueError(f"dark 只接受 {list(DARK_DIRS)} 或 None，收到 {dark!r}")
+    if fund == "unknown":
+        return fund, f"明盘不可得，暗盘={dark} 不参与合并（不拿暗盘猜明盘方向）"
+
+    if dark == "流入":
+        if fund == "single_in":
+            return "double_in", "暗盘流入 + 明盘流入 → 双流入"
+        if fund == "double_out":
+            return "divergent", "明盘流出但暗盘流入 → 方向相反，降至分歧"
+        return fund, f"暗盘流入，档位不变（{fund}）"
+
+    if dark in ("流出", "分歧"):
+        if fund in ("double_in", "single_in"):
+            return "divergent", f"明盘流入但暗盘{dark} → 方向相反，降至分歧（{FUND_POINTS['divergent']:+d}）"
+        return fund, f"暗盘{dark}，与本档{fund}同向或更差，档位不变"
+
+    # 中性 / 无大宗：暗盘没有方向信息
+    return fund, f"暗盘{dark}（无方向信息），档位不变（{fund}）"
 
 
 def _check_anchor(key: str, value) -> int:
@@ -191,15 +243,18 @@ def score(
     market: str = "neutral",
     a_threshold: int = None,
     emotion_phase: str = None,
+    dark: str = None,
 ) -> dict:
     """给一只标的打分。参数全部是读数，函数内不含任何判断性猜测。
 
     必填：gs（"G"/""/"S"）、purple（紫柱活跃度数值）、fund
-         （"double_in"/"single_in"/"double_out"）
+         （"double_in"/"single_in"/"divergent"/"double_out"/"unknown"）
     精筛：board/hardtech/leader/lhb/winrate，只能取各自锚点值
     负面：continuous_outflow / bad_news / high_position / high_volume
     追高数值：surge_5d / bias_20 —— **传百分数**（30.5 = +30.5%，不是 0.305），
-         由本函数按 30% / 15% 阈值判定，不要在外面先比完再塞布尔
+         由本函数按 30% / 15% 阈值判定，不要在外面先比完再塞布尔。
+         bias_20 是「收盘价相对 MA20 的偏离百分比」，**不是**第四节技术评分里
+         「相对 MA5 的乖离 20 分」，两者只是名字像，不是同一个指标。
     题材：pure_theme + no_fundamentals（配合高位放量触发第 4 条）
     环境：market（"strong"/"neutral"/"weak"）→ A 档门槛 65/70/75，
          或直接给 a_threshold 覆盖
@@ -207,15 +262,21 @@ def score(
          按第七节六阶段表把**单票可判定**的候选池规则落下来（降档/清空 A），
          并按阶段给出 pool_cap（池级只数上限，由调用方排序截断）。
          传 None 表示不做情绪缩放，此时结果与纯总分定档一致。
+         阶段名本身由 `_market_phase.py` 按 ge2/fb/h/promo/seal 判出，本函数不判阶段。
+    暗盘：dark（"流入"/"分歧"/"中性"/"流出"/"无大宗"）——暗盘方向读数。
+         传入后按 merge_fund() 与 fund 合并：**只能往下压**，唯一能往上抬的是
+         single_in + 流入 → double_in。传 None 表示没有暗盘信息，不做合并。
 
     返回 dict：共振分、精筛分、扣分、总分（clamp 0~90）、档位、
-             基础档位、降级规则与原因、情绪规则与 pool_cap。
+             基础档位、降级规则与原因、情绪规则与 pool_cap、
+             资金档（合并前/后 + 合并说明）、暗盘标记、追高惩罚标记。
     """
     # ---------------- 入参校验 ----------------
     if gs not in GS_POINTS:
         raise ValueError(f"gs 只接受 'G' / '' / 'S'，收到 {gs!r}")
     if fund not in FUND_POINTS:
-        raise ValueError(f"fund 只接受 'double_in'/'single_in'/'double_out'/'unknown'，收到 {fund!r}")
+        raise ValueError(
+            f"fund 只接受 {'/'.join(repr(k) for k in FUND_POINTS)}，收到 {fund!r}")
     if a_threshold is None:
         if market not in A_THRESHOLDS:
             raise ValueError(f"market 只接受 {list(A_THRESHOLDS)}，收到 {market!r}")
@@ -229,6 +290,8 @@ def score(
         )
 
     # ---------------- 1. 共振基础分（0~50，可为负） ----------------
+    fund_org = fund
+    fund, fund_note = merge_fund(fund, dark)
     gs_pts = GS_POINTS[gs]
     pur_pts = purple_points(purple)
     fund_pts = FUND_POINTS[fund]
@@ -273,7 +336,12 @@ def score(
     pool_cap = None
     emotion_note = None
     no_new_entry = False
+    chase_penalty = False
     cur_grade = base_grade
+
+    # 资金档被暗盘改过就必须留痕，否则报告里会看到「明明暗盘净卖却写着单边流入」。
+    if fund != fund_org:
+        reasons.append(f"资金档 {fund_org} → {fund}（{fund_note}，{fund_pts:+d} 分）")
 
     if emotion_phase is not None:
         spec = EMOTION_PHASES[emotion_phase]
@@ -281,6 +349,10 @@ def score(
         pool_cap = spec["cap"]
         emotion_note = spec["note"]
         no_new_entry = bool(spec.get("no_entry", False))
+        # 追高惩罚是**阶段级标记**（第七节：高潮期「强制追高惩罚、A 档减半」），
+        # 只要阶段命中 E3 就置真，不看这只票自己有没有追高特征——
+        # 个股自己的追高读数另有 risk_flags 记录，两个别混。
+        chase_penalty = (env_rule == "E3")
         if spec["ceiling"] == "B" and cur_grade == "A":
             cur_grade = "B"
             tail = f"；同时命中追高特征：{'、'.join(lbl for _, lbl in hits)}" if hits else ""
@@ -361,6 +433,11 @@ def score(
         "gs": gs,
         "purple": purple,
         "fund": fund,
+        "fund_org": fund_org,
+        "fund_pts": fund_pts,
+        "fund_note": fund_note,
+        "fund_divergent": fund == "divergent",
+        "dark": dark,
         "resonance": resonance,
         "resonance_detail": {"gs": gs_pts, "purple": pur_pts, "fund": fund_pts},
         "refine": refine,
@@ -378,10 +455,12 @@ def score(
         "downgrade_rule": binding_rule,
         "b_low": b_low,
         "risk_flags": hit_labels,
+        "bias_20": bias_20,
         "high_volume_combo": high_volume_combo,
         "emotion_phase": emotion_phase,
         "emotion_rule": env_rule,
         "emotion_note": emotion_note,
+        "chase_penalty": chase_penalty,
         "pool_cap": pool_cap,
         "no_new_entry": no_new_entry,
         "reasons": reasons,
@@ -391,7 +470,10 @@ def score(
 def format_result(r: dict) -> str:
     """一行式摘要，便于贴进报告或对比两次运行。"""
     d = r["resonance_detail"]
-    comp = f"共振 {r['resonance']}（GS {d['gs']:+d} / 紫柱 {d['purple']:+d} / 资金 {d['fund']:+d}）"
+    fund_txt = f"{r['fund']} {d['fund']:+d}"
+    if r["fund"] != r["fund_org"]:
+        fund_txt = f"{r['fund_org']}→{r['fund']} {d['fund']:+d}"
+    comp = f"共振 {r['resonance']}（GS {d['gs']:+d} / 紫柱 {d['purple']:+d} / 资金 {fund_txt}）"
     comp += f" + 精筛 {r['refine']}"
     if r["penalty"]:
         comp += f" − 扣分 {abs(r['penalty'])}"
@@ -402,9 +484,13 @@ def format_result(r: dict) -> str:
         tail += f"｜降级 {r['base_grade']}→{r['grade']}（{r['downgrade_rule']}）"
     if r["b_low"]:
         tail += "｜B 档末位"
+    if r["fund_divergent"]:
+        tail += f"｜⚠️暗盘分歧（暗盘={r['dark']}）"
     if r["emotion_phase"]:
         cap = r["pool_cap"]
         tail += f"｜情绪={r['emotion_phase']}" + (f"／池上限 {cap}" if cap is not None else "")
+    if r["chase_penalty"]:
+        tail += "｜追高惩罚=是"
     return comp + tail
 
 
@@ -536,17 +622,43 @@ SELFTEST_CASES = [
                        board=10, hardtech=5, leader=10, lhb=5, winrate=2),
         "expect_total": 55, "expect_grade": "B", "expect_rule": None,
     },
+    {
+        # 2026-11-29 资金四档：明盘流入 + 暗盘流出 → 分歧 −5，不许再算单边 +12。
+        # 15 + 8 − 5 + 32 = 50，刚好压住 B 档门槛。
+        "name": "用例9 暗盘流出→分歧",
+        "kwargs": dict(gs="G", purple=40, fund="single_in", dark="流出",
+                       board=10, hardtech=5, leader=10, lhb=5, winrate=2),
+        "expect_total": 50, "expect_grade": "B", "expect_rule": None,
+        "expect_fund": "divergent",
+        "expect_reason_contains": "暗盘流出",
+    },
+    {
+        # 唯一能往上抬的方向：单边 + 暗盘流入 → 双流入。15 + 8 + 20 + 32 = 75。
+        "name": "用例10 暗盘流入→双流入",
+        "kwargs": dict(gs="G", purple=40, fund="single_in", dark="流入",
+                       board=10, hardtech=5, leader=10, lhb=5, winrate=2),
+        "expect_total": 75, "expect_grade": "A", "expect_rule": None,
+        "expect_fund": "double_in",
+    },
+    {
+        # 明盘不可得时，暗盘流入也不能替它编一个明盘方向（否则又是白送分）。
+        "name": "用例11 unknown不因暗盘升级",
+        "kwargs": dict(gs="G", purple=40, fund="unknown", dark="流入",
+                       board=10, hardtech=5, leader=10, lhb=5, winrate=2),
+        "expect_total": 55, "expect_grade": "B", "expect_rule": None,
+        "expect_fund": "unknown",
+    },
 ]
 
 # 情绪周期六阶段：同一只 76 分 A 档票，只换 emotion_phase，看档位与 pool_cap 怎么动。
 # market 固定 weak（门槛 75），基准档位 A —— 否则测不出「情绪把 A 压下来」。
 EMOTION_CASES = [
-    {"phase": "冰点", "expect_grade": "B", "expect_rule": "E2", "expect_cap": 1},
-    {"phase": "启动", "expect_grade": "A", "expect_rule": None, "expect_cap": 3},
-    {"phase": "主升", "expect_grade": "A", "expect_rule": None, "expect_cap": 5},
-    {"phase": "高潮", "expect_grade": "B", "expect_rule": "E3", "expect_cap": None},
-    {"phase": "退潮", "expect_grade": "B", "expect_rule": "E1", "expect_cap": 0},
-    {"phase": "修复", "expect_grade": "A", "expect_rule": None, "expect_cap": None},
+    {"phase": "冰点", "expect_grade": "B", "expect_rule": "E2", "expect_cap": 1,    "expect_chase": False},
+    {"phase": "启动", "expect_grade": "A", "expect_rule": None, "expect_cap": 3,    "expect_chase": False},
+    {"phase": "主升", "expect_grade": "A", "expect_rule": None, "expect_cap": 5,    "expect_chase": False},
+    {"phase": "高潮", "expect_grade": "B", "expect_rule": "E3", "expect_cap": None, "expect_chase": True},
+    {"phase": "退潮", "expect_grade": "B", "expect_rule": "E1", "expect_cap": 0,    "expect_chase": False},
+    {"phase": "修复", "expect_grade": "A", "expect_rule": None, "expect_cap": None, "expect_chase": False},
 ]
 
 
@@ -571,6 +683,11 @@ def _selftest() -> int:
             pass_case = False
         if "expect_b_low" in c and r1["b_low"] != c["expect_b_low"]:
             pass_case = False
+        if "expect_fund" in c and r1["fund"] != c["expect_fund"]:
+            pass_case = False
+        # 不传 emotion_phase 时 chase_penalty 必须恒为 False——它是 E3 的标记，不是默认值
+        if r1["chase_penalty"]:
+            pass_case = False
         ok = ok and pass_case
         mark = "PASS" if pass_case else "FAIL"
         detail = []
@@ -586,6 +703,10 @@ def _selftest() -> int:
             detail.append(f"原因缺「{kw}」")
         if "expect_b_low" in c and r1["b_low"] != c["expect_b_low"]:
             detail.append(f"b_low {r1['b_low']}≠{c['expect_b_low']}")
+        if "expect_fund" in c and r1["fund"] != c["expect_fund"]:
+            detail.append(f"资金档 {r1['fund']}≠{c['expect_fund']}")
+        if r1["chase_penalty"]:
+            detail.append("无情绪阶段却置了 chase_penalty")
         print(f"{c['name']:26s} {r1['resonance']:>4d} {r1['refine']:>4d} "
               f"{r1['penalty']:>4d} {r1['total']:>4d} {r1['grade']:>4s} "
               f"{str(r1['downgrade_rule'] or '-'):>4s}  {mark} "
@@ -595,7 +716,7 @@ def _selftest() -> int:
     print("-" * 100)
     print("情绪周期六阶段（同一只 76 分 A 档票，market=weak 门槛 75，只换 emotion_phase）")
     print(f"{'阶段':6s} {'基准':>4s} {'实际':>4s} {'规则':>4s} {'pool_cap':>8s} "
-          f"{'只出不进':>8s}  判定")
+          f"{'只出不进':>8s} {'追高惩罚':>6s}  判定")
     print("-" * 100)
     for ec in EMOTION_CASES:
         r = score(**{**_EMO_BASE, "market": "weak", "emotion_phase": ec["phase"]})
@@ -606,12 +727,15 @@ def _selftest() -> int:
             and r["grade"] == ec["expect_grade"]
             and r["downgrade_rule"] == ec["expect_rule"]
             and (r["pool_cap"] == ec["expect_cap"])
+            and (r["chase_penalty"] == ec["expect_chase"])
         )
         ok = ok and pass_e
-        exp = "%s/%s/cap=%s" % (ec["expect_grade"], ec["expect_rule"], ecap)
+        exp = "%s/%s/cap=%s/追高=%s" % (ec["expect_grade"], ec["expect_rule"], ecap,
+                                       ec["expect_chase"])
         print(f"{ec['phase']:6s} {r['base_grade']:>4s} {r['grade']:>4s} "
               f"{str(r['downgrade_rule'] or '-'):>4s} {cap:>8s} "
-              f"{str(r['no_new_entry']):>8s}  {'PASS' if pass_e else 'FAIL'} "
+              f"{str(r['no_new_entry']):>8s} {str(r['chase_penalty']):>6s}  "
+              f"{'PASS' if pass_e else 'FAIL'} "
               f"{'' if pass_e else '｜期望 ' + exp}")
 
     # 情绪与个股级规则不互相遮蔽：退潮期的一只持续流出票，仍必须进 C（不是 B）
@@ -648,6 +772,8 @@ def _selftest() -> int:
         ("emotion 给 '牛市'", dict(gs="G", purple=40, fund="double_in", emotion_phase="牛市")),
         ("surge_5d 传布尔", dict(gs="G", purple=40, fund="double_in", surge_5d=True)),
         ("surge_5d 超范围", dict(gs="G", purple=40, fund="double_in", surge_5d=1e6)),
+        ("dark 给 '净买'", dict(gs="G", purple=40, fund="double_in", dark="净买")),
+        ("bias_20 超范围", dict(gs="G", purple=40, fund="double_in", bias_20=-500)),
     ]
     for label, kwargs in bad_inputs:
         try:
