@@ -47,6 +47,71 @@ agent_created: true
 > **t 值只引用这三个数，别混用**：正向最强 **1.25**（`G 且 紫柱≥68`）；负向最强绝对值 **1.87**（`GS=S`）；
 > 唯一 |t|>2 的是 `S + 紫柱走弱`，**−2.04**。
 
+## 运行环境（两端通用，2026-11-29 补）
+
+本技能刻意做成**一份源码、两处可跑**：WorkBuddy 技能目录与豆包/本地任意目录通用。
+
+- **依赖**：只用 Python 标准库 + `pandas` / `numpy`，**不依赖 `requests`**（本机没装也能跑）。
+  Python 3.10+ 即可，实测 3.11.9 + pandas 3.1.0 通过。
+- **解释器路径不写死**：下文示例里的 `D:/Python3.11/python.exe` 只是开发机路径，换成本机
+  任何解释器即可（Windows 建议先 `$env:QLY_PY = "D:\Python3.11\python.exe"`，Linux/macOS 用 `python3`）。
+- **兄弟技能定位不写死**：`pipeline.py` 按下面顺序找 `decision_indicators.py`，找到就用：
+  ① 环境变量 `QLY_FACTOR_SCRIPTS`；② 同目录；③ `../../qianliyan-factor-loader/scripts`；
+  ④ `../../../qianliyan-factor-loader/scripts`。都找不到会直接报错并给出该设哪个变量，**不会静默降级**。
+- **网络要求**：东财 `push2`（全市场快照）与 `push2his`（日 K）为必需；腾讯接口只作加速，
+  取不到时 `decision_indicators._load_ohlcv` 会自动回落东财并校验覆盖长度（腾讯有 320 根静默截断）。
+- **安装位置**：WorkBuddy → `.workbuddy/skills/decision-pioneer-stock-screener/`；
+  豆包 → `.doubao/agent_mode/workspace/.skills/decision-pioneer-stock-screener/`。两边同一个目录名，
+  `qianliyan-factor-loader` 必须与它**并列**放，否则要靠 `QLY_FACTOR_SCRIPTS` 指过去。
+
+### 一键全链路：`scripts/pipeline.py`
+
+```bash
+# 全市场：取数 → 六条硬过滤 → GS/紫柱复刻 → 资金判档 → 打分分级
+python scripts/pipeline.py --out ./out_YYYYMMDD
+# 带情绪阶段（先用 fetch_phase 取读数，存成 json 再传）
+python scripts/pipeline.py --out ./out_20261127 --market weak --phase-file readings.json
+# 只用已有数据重跑打分（跳过取数，秒级）
+python scripts/pipeline.py --out ./out_retry --input ./out_YYYYMMDD/stage2.csv
+# 限流调试：只取前 N 只（按主力净额降序，不代表全市场分布，只用于验证链路）
+python scripts/pipeline.py --out ./tmp --limit 12 --no-score
+```
+
+输出 `stage2.csv`（逐票取数+指标）、`score2.csv`（逐票打分+分级）、`run.log`（含剔除明细、
+取数源、口径声明）。**资金判档是代理口径**：明盘=东财主力净额 `f62`，暗盘=大宗净额，
+暗盘取不到时按单向处理并在 `fund_note` 里写明，绝不用 0 冒充。
+
+> 已知限制：`--limit` 取的是主力净额前 N 只，涨停占比高（实测 12 只里 9 只被"买不进"剔掉），
+> 所以调试跑出来的候选数不代表真实规模，别据此判断池子大小。
+
+### 自检三件套（改完必跑）
+
+```bash
+python scripts/score.py --selftest            # 35 项
+python scripts/_market_phase.py --selftest    # 26 项
+python scripts/fetch_phase.py --selftest      # 15 项（离线）
+```
+
+### 抱团项取数：`scripts/fetch_institution.py`（V1.5.2 补）
+
+rubric 第 136 行三档里，以前只有②「行业市值前 20%」有数据，①③没有取数端，规则等于空转。现在：
+
+```bash
+python scripts/fetch_institution.py --codes-file <含 code/leader 的 CSV> --out ./out
+```
+
+- **① 机构持股占比环比**：东财 `RPT_F10_MAIN_ORGHOLD` 季度机构持仓，两期 `TOTAL_SHARES_RATIO` 相减，
+  与字段 `CHANGE_RATIO_CHANGE` 同号且差 <0.05 才采信（可自行复算，公告日早于基准日，无未来函数）。
+- **③ 北向或机构专用席位近 5 日净买入**：⚠️ **北向日频不可得**——东财表只留最新季度末快照，
+  基准日全市场查询返回空；NiuCap 上游也记「北向已停止实时披露」。所以走 rubric 原文「**或**」的
+  后一支：东财 `RPT_DATA_BLOCKTRADE` 近 5 个交易日机构专用席位买额 − 卖额 > 0。
+  **北向季度读数只留档、不进打分，不拿季度数冒充日频**。
+- **读数缺失** → `leader` 保持原值并标 `missing`，不猜、不回退、不拿上期顶。
+- ⚠️ **补数据 ≠ 自动 +4 分**：2026-11-27 批次 60 只里只有 1 只满足满分三条件；最高分票寒武纪
+  机构持股占比环比 −1.83pct、5 日机构专用净买 0，保持 6 分。别把「缺 4 分」的上限测算当成承诺。
+- 两源口径冲突要写清：NeoData `shareholder` 的公募 `total_pct_float_chg` 与东财整体机构口径
+  可能方向相反（统计范围不同），**打分只用可复算的东财口径**，不混用、不拿它改分。
+
 ## 四步执行流程
 
 ### 第一步：共振计分（0~50 分，累加不设门）
@@ -277,5 +342,17 @@ A 档门槛是**入参，不是常数**：强市 65 / 中性 70 / 弱市 75（`s
   取不到/缺项/分母为 0 → 抛 `PhaseDataError`（带 `missing`），**不回退常量**。
   自检：`--selftest`（15 项，含两个分母取错的反例）；`--date 20261127` 打七个字段与三个原始计数。
   这是**判定端**，`score.py` 只是接收端——不跑它就只能目测，而目测是文档明令禁止的。
+- **`scripts/fetch_institution.py`（抱团项取数器，V1.5.2）**：按 rubric 第 136 行三档判 `leader`（0/6/10），
+  输出 `institution_data.csv`（逐票读数 + 三条件 + 新 leader）与 `institution_meta.json`（取数元数据）。
+  自检 `--selftest`（**7 项离线**，含「读数缺失保持原值」「字段与自算反号判不可得」两个兜底用例）。
+  **北向日频不可得是硬事实**（东财表只留最新季度末快照），脚本不拿季度数冒充「近 5 日」；
+  读数缺失标 `missing` 并保持原 leader。技能版参数化 `--codes-file` / `--out`，可换批次复用。
+  口径与两源冲突的处理见上面「抱团项取数」小节及 `scoring-rubric.md` 第二节。
+- **`scripts/pipeline.py`（全链路，2026-11-29 补）**：取数 → 六条硬过滤 → GS/紫柱复刻 →
+  资金判档 → 情绪阶段 → 打分分级，输出 `stage2.csv` / `score2.csv` / `run.log`。
+  兄弟技能定位不写死：环境变量 `QLY_FACTOR_SCRIPTS` → 同目录 → 上级兄弟目录，找不到直接报错不静默降级。
+  ⚠️ 已知限制见 SKILL.md「运行环境」章节：它目前只传共振三项，精筛五项与 `pool_cap` 截断未接入，
+  所以「全链路」打出的分数天花板是 50，不会出 A 档；`classify_fund` 的 `single_out` 与
+  `score.py` 五档取值域也不对齐（会被异常分支跳过打分）——这两处待修，别拿它当最终分级结果。
 - `references/scoring-rubric.md`：综合得分计算公式、五维打分权重表、共振判定细则、A/B/C 分级阈值、强制降级规则、完整输出模板示例。**第七节为量化增强补全**（情绪周期六阶段 / 打板情绪复合分 / RPS 相对强度 / 技术评分六维 / 追高惩罚 / 动态门槛 / 龙虎榜后验），来源为 GitHub 开源项目 qstock · stock-picker · NiuCap，**2026-11-29 已逐条回源核验并按源码更正 10 处抄错**（详见该节开头的核验状态表）。**第八节是共振降权的证据**（Newey-West 显著性检验、扣成本净额、三条已否决方案），改动第一/三/四节前必读。执行打分前先读第七、八节
 - 依赖技能 `qianliyan-factor-loader`（千离眼因子数据加载器）：基础价量/估值因子统一取数入口，本技能在「数据源路由」中调用其 `get_live()`；两者为「数据层 → 策略层」的分层关系，非重复实现
