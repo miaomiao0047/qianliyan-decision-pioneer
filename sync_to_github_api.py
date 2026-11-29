@@ -34,6 +34,7 @@ FILES = [
     "references/scoring-rubric.md",
     "scripts/score.py",
     "scripts/_market_phase.py",
+    "scripts/fetch_phase.py",
     "sync_to_github.sh",
     "sync_to_github_api.py",
 ]
