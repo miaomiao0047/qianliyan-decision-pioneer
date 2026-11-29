@@ -6,7 +6,7 @@
 
 ## 版本
 
-**V1.2**（2026-11-30）——第七节量化增强**逐条回源核验并更正**：
+**V1.2**（2026-11-29）——第七节量化增强**逐条回源核验并更正**：
 - 拿 qstock / stock-picker / NiuCap 的**全量仓库快照**逐条对源码，更正 10 处：
   - 情绪周期六阶段：原按「涨停数 / 上涨占比」判定，上游实际按 `ge2`（二板以上家数）/ `fb`（首板数）/ `h`（连板高度）/ `promo`（晋级率）/ `seal`（封板率）判定，阈值已按源码常量重写（并补上「EMA(1/3) 平滑 + 连续 2 日确认 + 固定判定顺序」）
   - RPS 公式：原写「涨幅 ÷ 排位 × 100」量纲错误，上游是 `(1 − 排名/总数) × 100` 百分位
@@ -18,7 +18,7 @@
   → ③标「不可得」。不再一律写「拿不到也编不了」
 - 提示 GS/紫柱均为**弱信号**（紫柱三档 5 日超额 +0.09/+0.13/+0.47%，GS 的 G−S 差 +0.82%），
   只能当加分项，不能单指标定档
-- 完整核验记录见资料库 [`_AUDIT-2026-11-30.md`](https://github.com/miaomiao0047/qianliyan-research-library/blob/main/_AUDIT-2026-11-30.md)
+- 完整核验记录见资料库 [`_AUDIT-2026-11-29.md`](https://github.com/miaomiao0047/qianliyan-research-library/blob/main/_AUDIT-2026-11-29.md)
 
 **V1.1**（2026-11-29）——接入五条真实数据取证通道：
 - 依赖技能 `qianliyan-factor-loader` 升至 V1.4，新增 `margin` / `top_traders` / `shareholder` / `dividend` / `macro_cn` / `macro_global` 六个 NeoData 通道及解析函数
